@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach } from 'vitest'
 import { write, remove } from '../src/storage.js'
 import {
   listSessions, getSession, createSession, updateSession, deleteSession,
-  collectSessionImagePaths, titleFromText, exportMarkdown, fitSessionBudget,
+  collectSessionImagePaths, titleFromText, exportMarkdown, fitSessionBudget, clearSessionsByMode,
 } from '../src/sessions.js'
 
 const IDX_KEY = 'pideck.sessions.idx'
@@ -42,6 +42,21 @@ describe('会话 CRUD 与索引', () => {
     updateSession(a.id, { title: 'a' })
     expect(listSessions('g1').map(s => s.id)).toEqual([a.id, expect.any(String)])
     expect(listSessions('g2').map(s => s.id)).toEqual([b.id])
+  })
+
+  it('快速会话保存时剥离生成图片的 Base64，只保留本机路径', () => {
+    const s = createSession('q-image', {}, { mode: 'quick', kind: 'image' })
+    const dataUrl = 'data:image/png;base64,AAAA'
+    s.messages.push({ role: 'user', text: '画一只猫' })
+    s.messages.push({ role: 'assistant', text: '', images: [{ path: '/tmp/a.png', dataUrl }] })
+
+    updateSession(s.id, { messages: s.messages })
+
+    const saved = getSession(s.id)
+    expect(saved.messages[1].images[0].path).toBe('/tmp/a.png')
+    expect(saved.messages[1].images[0].dataUrl).toBeUndefined()
+    // 内存中的对象不被改写，当前画面仍可直接显示
+    expect(s.messages[1].images[0].dataUrl).toBe(dataUrl)
   })
 })
 
@@ -169,5 +184,91 @@ describe('辅助函数', () => {
         { role: 'user', text: '图2', imagePaths: ['C:\\img\\2.jpg', 123] },
       ],
     })).toEqual(['/a/1.png', 'C:\\img\\2.jpg'])
+  })
+
+  it('collectSessionImagePaths：同时收集生图结果 images[].path 并去重', () => {
+    expect(collectSessionImagePaths({
+      messages: [
+        { role: 'user', imagePaths: ['/a/1.png'] },
+        { role: 'assistant', images: [{ path: '/out/1.png' }, { path: '' }, null, { path: '/out/2.png' }] },
+        { role: 'assistant', images: [{ path: '/out/1.png' }] },
+      ],
+    })).toEqual(['/a/1.png', '/out/1.png', '/out/2.png'])
+  })
+})
+
+describe('双模式会话隔离', () => {
+  it('快速会话不分配 Pi 会话 ID；工作台会话默认视为 workbench', () => {
+    const quick = createSession('q-chat', {}, { mode: 'quick', kind: 'chat' })
+    const wb = createSession('agent', {})
+    expect(quick.mode).toBe('quick')
+    expect(quick.piSessionId).toBe('')
+    expect(wb.mode).toBe('workbench')
+    expect(wb.piSessionId).toMatch(/^pideck-/)
+
+    expect(listSessions({ mode: 'quick' }).map(s => s.id)).toEqual([quick.id])
+    expect(listSessions({ mode: 'workbench' }).map(s => s.id)).toEqual([wb.id])
+  })
+
+  it('clearSessionsByMode 只清目标模式，另一模式会话保留', () => {
+    const quick = createSession('q-chat', {}, { mode: 'quick' })
+    const wb = createSession('agent', {})
+    const removed = clearSessionsByMode('quick')
+    expect(removed.map(s => s.id)).toEqual([quick.id])
+    expect(getSession(quick.id)).toBeNull()
+    expect(getSession(wb.id)).toBeTruthy()
+    expect(listSessions({ mode: 'workbench' }).map(s => s.id)).toEqual([wb.id])
+  })
+
+  it('exportMarkdown 对快速会话使用“助手”角色名并输出生成图片计数', () => {
+    const md = exportMarkdown({
+      title: '生图',
+      mode: 'quick',
+      messages: [
+        { role: 'user', text: '一只猫' },
+        { role: 'assistant', text: '', images: [{ path: '/a.png' }, { path: '/b.png' }] },
+      ],
+    })
+    expect(md).toContain('## 助手')
+    expect(md).toContain('> 2 张生成图片')
+    expect(md).not.toContain('## Pi')
+  })
+})
+
+describe('v1.0.3 工作台会话迁移', () => {
+  it('旧同步库工作台会话搬到本机存储，快速会话仍留在同步库', () => {
+    localStorage.clear()
+    const legacy = {
+      id: 's-legacy1', groupId: 'agent', title: '旧会话',
+      messages: [{ role: 'user', text: 'hi' }], piSessionId: 'pideck-old1',
+      createdAt: 1, updatedAt: 2,
+    }
+    write(ITEM_PREFIX + 's-legacy1', legacy)
+    write(IDX_KEY, [{ id: 's-legacy1', groupId: 'agent', title: '旧会话', piSessionId: 'pideck-old1', updatedAt: 2 }])
+
+    const wb = new Map()
+    const orig = globalThis.window.piBridge
+    globalThis.window.piBridge = {
+      wbList: () => [...wb.values()].map(s => ({ ...s, messages: undefined })),
+      wbGet: id => wb.get(id) || null,
+      wbSave: s => { wb.set(s.id, s); return true },
+      wbRemove: id => { const s = wb.get(id) || null; wb.delete(id); return s },
+      wbClear: () => { const all = [...wb.values()]; wb.clear(); return all },
+    }
+    try {
+      const wbList = listSessions({ mode: 'workbench' })
+      expect(wbList.map(s => s.id)).toEqual(['s-legacy1'])
+      expect(wb.get('s-legacy1').messages).toHaveLength(1)
+      // 本地写入成功后同步库副本被移除
+      expect(getSession('s-legacy1').mode).toBe('workbench')
+      expect(JSON.parse(localStorage.getItem(IDX_KEY))).toEqual([])
+
+      const quick = createSession('q-chat', {}, { mode: 'quick' })
+      expect(listSessions({ mode: 'quick' }).map(s => s.id)).toEqual([quick.id])
+      expect(wb.has(quick.id)).toBe(false)
+      expect(listSessions({ mode: 'workbench' }).map(s => s.id)).toEqual(['s-legacy1'])
+    } finally {
+      globalThis.window.piBridge = orig
+    }
   })
 })

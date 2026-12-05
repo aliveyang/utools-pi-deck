@@ -8,15 +8,35 @@ const props = defineProps({
   sessions: { type: Array, default: () => [] },
   currentSessionId: { type: String, default: '' },
   confirmDeleteId: { type: String, default: '' },
+  mode: { type: String, default: 'quick' },
 })
-const emit = defineEmits(['close', 'select', 'requestRemove'])
+const emit = defineEmits(['close', 'select', 'requestRemove', 'switchMode', 'rename'])
 
 const searchEl = ref(null)
 const historyIndex = ref(0)
+const renamingId = ref('')
+const renameText = ref('')
 const { search, filteredSessions, groupedSessions } = useSessionFilter(toRef(props, 'sessions'))
 
 onMounted(() => { nextTick(() => searchEl.value && searchEl.value.focus()) })
 watch(search, () => { historyIndex.value = 0 })
+watch(() => props.mode, () => { historyIndex.value = 0; renamingId.value = '' })
+
+function startRename(s) {
+  renamingId.value = s.id
+  renameText.value = s.title || ''
+  nextTick(() => {
+    const el = document.querySelector('.h-rename')
+    if (el) { el.focus(); el.select && el.select() }
+  })
+}
+function commitRename() {
+  const id = renamingId.value
+  const title = renameText.value.trim()
+  renamingId.value = ''
+  if (id && title) emit('rename', id, title.slice(0, 60))
+}
+function cancelRename() { renamingId.value = '' }
 
 function moveHistory(delta) {
   const n = filteredSessions.value.length
@@ -47,6 +67,10 @@ function isFocusedSession(s) {
         <input ref="searchEl" v-model="search" class="drawer-search" placeholder="搜索会话" />
         <button class="icon-btn" @click="emit('close')" title="关闭"><Icon name="close" :size="12" /></button>
       </div>
+      <div class="drawer-tabs" role="tablist">
+        <button class="drawer-tab" role="tab" :class="{ active: mode === 'quick' }" :aria-selected="mode === 'quick'" @click="emit('switchMode', 'quick')">快速</button>
+        <button class="drawer-tab" role="tab" :class="{ active: mode === 'workbench' }" :aria-selected="mode === 'workbench'" @click="emit('switchMode', 'workbench')">工作台</button>
+      </div>
       <div class="drawer-list">
         <template v-for="bucket in groupedSessions" :key="bucket.label">
           <div class="drawer-label">{{ bucket.label }}</div>
@@ -55,7 +79,11 @@ function isFocusedSession(s) {
             :class="{ active: currentSessionId === s.id, focus: isFocusedSession(s) }"
             @click="emit('select', s.id)" @keydown.enter.stop.prevent="emit('select', s.id)"
           >
-            <span class="h-title">{{ s.title }}</span>
+            <input
+              v-if="renamingId === s.id" v-model="renameText" class="h-rename"
+              @click.stop @keydown.enter.stop.prevent="commitRename" @keydown.esc.stop.prevent="cancelRename" @blur="commitRename"
+            />
+            <span v-else class="h-title" title="双击重命名" @dblclick.stop="startRename(s)">{{ s.title }}</span>
             <span class="h-time">{{ relTime(s.updatedAt) }}</span>
             <button
               class="h-del" :class="{ confirming: confirmDeleteId === s.id }"
@@ -67,7 +95,7 @@ function isFocusedSession(s) {
             </button>
           </div>
         </template>
-        <div v-if="!filteredSessions.length" class="drawer-empty">{{ search ? '没有匹配的会话' : '还没有对话' }}</div>
+        <div v-if="!filteredSessions.length" class="drawer-empty">{{ search ? '没有匹配的会话' : (mode === 'quick' ? '还没有快速会话' : '还没有工作台会话') }}</div>
       </div>
       <div class="drawer-foot">
         <span><kbd>↑</kbd><kbd>↓</kbd> 选择</span>
@@ -87,6 +115,13 @@ function isFocusedSession(s) {
 }
 @keyframes drawer-in { from { transform: translateX(12px); opacity: 0 } to { transform: none; opacity: 1 } }
 .drawer-head { display: flex; align-items: center; gap: 8px; padding: 10px 10px 10px 12px; border-bottom: 1px solid var(--line); }
+.drawer-tabs { display: flex; gap: 2px; padding: 6px 10px 0; border-bottom: 1px solid var(--line); }
+.drawer-tab {
+  font-size: 11.5px; color: var(--ink-3); padding: 5px 10px; border-radius: 5px 5px 0 0;
+  border-bottom: 2px solid transparent;
+}
+.drawer-tab:hover { color: var(--ink-2); }
+.drawer-tab.active { color: var(--accent); border-bottom-color: var(--accent); }
 .drawer-search-ico { color: var(--ink-3); flex: none; }
 .drawer-search { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; font-size: 12.5px; padding: 2px 0; }
 .drawer-search::placeholder { color: var(--ink-3); }
@@ -100,6 +135,10 @@ function isFocusedSession(s) {
 .h-row.active { color: var(--accent); }
 .h-row:focus-visible { box-shadow: inset 0 0 0 1px var(--accent); }
 .h-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.h-rename {
+  flex: 1; min-width: 0; font-size: 12.5px; color: var(--ink); background: var(--surface-2);
+  border: 1px solid var(--accent); border-radius: 4px; padding: 2px 5px; outline: 0;
+}
 .h-time { font-size: 10.5px; color: var(--ink-3); flex: none; }
 .h-del {
   opacity: 0; width: 18px; height: 18px; border-radius: 4px; color: var(--ink-3);

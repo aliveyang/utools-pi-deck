@@ -548,10 +548,21 @@ function mapPiEvent(rec, handlers) {
     return false
   }
   if (rec.type === 'tool_execution_end') {
-    if (h.onTool) h.onTool('end', rec.toolName, rec.result, rec.toolCallId)
+    if (h.onTool) h.onTool('end', rec.toolName, rec.result, rec.toolCallId, {
+      isError: !!rec.isError,
+      durationMs: Number(rec.durationMs) || 0,
+    })
     return false
   }
   if (rec.type === 'agent_start' || rec.type === 'turn_start') {
+    if (h.onEvent) h.onEvent(rec)
+    return false
+  }
+  // 扩展 UI / 队列 / 压缩等控制事件：原样转发给调用方决定如何呈现
+  if (rec.type === 'extension_ui_request' || rec.type === 'queue_update' ||
+      rec.type === 'compaction_start' || rec.type === 'compaction_end' ||
+      rec.type === 'session_info_changed' || rec.type === 'thinking_level_changed' ||
+      rec.type === 'auto_retry_start' || rec.type === 'auto_retry_end') {
     if (h.onEvent) h.onEvent(rec)
     return false
   }
@@ -713,17 +724,55 @@ function skillRoots(cwd) {
   return roots
 }
 
-function listSkills(cwd) {
+function listSkills(cwd, extraRoots) {
   const out = [], seen = new Set()
-  for (const r of skillRoots(cwd)) scanSkillsDir(r, out, seen)
+  const roots = [...skillRoots(cwd), ...(Array.isArray(extraRoots) ? extraRoots : [])]
+  for (const r of roots) scanSkillsDir(r, out, seen)
   return out
 }
 
-async function listSkillsAsync(cwd) {
+async function listSkillsAsync(cwd, extraRoots) {
   const out = [], seen = new Set()
   const visited = new Set()
-  for (const r of skillRoots(cwd)) await scanSkillsDirAsync(r, out, seen, visited)
+  const roots = [...skillRoots(cwd), ...(Array.isArray(extraRoots) ? extraRoots : [])]
+  for (const r of roots) await scanSkillsDirAsync(r, out, seen, visited)
   return out
+}
+
+// 提示词模板：~/.pi/agent/prompts 与工作区 .pi/prompts 下的 .md 文件
+function listTemplates(cwd) {
+  const dirs = []
+  if (cwd) dirs.push({ dir: path.join(cwd, '.pi', 'prompts'), source: 'project' })
+  dirs.push({ dir: path.join(agentDir(), 'prompts'), source: 'global' })
+  const out = []
+  for (const item of dirs) {
+    let names = []
+    try { names = fs.readdirSync(item.dir) } catch (_) { continue }
+    for (const name of names) {
+      if (!name.toLowerCase().endsWith('.md')) continue
+      const file = path.join(item.dir, name)
+      try {
+        const st = fs.statSync(file)
+        if (!st.isFile()) continue
+        const text = fs.readFileSync(file, 'utf8').slice(0, 4000)
+        let description = ''
+        const fm = /^---[\s\S]*?\ndescription:\s*(.+?)\s*$/m.exec(text)
+        if (fm) description = fm[1].replace(/^["']|["']$/g, '')
+        else {
+          const line = text.split(/\r?\n/).map(l => l.trim())
+            .find(l => l && !l.startsWith('---') && !l.startsWith('#') && !l.startsWith('```'))
+          description = line || ''
+        }
+        out.push({ name: name.slice(0, -3), description: description.slice(0, 120), path: file, source: item.source })
+      } catch (_) {}
+    }
+  }
+  const seen = new Set()
+  return out.filter(t => {
+    if (!t.name || seen.has(t.name)) return false
+    seen.add(t.name)
+    return true
+  }).slice(0, 100)
 }
 
 // ---------- 模型列表（带 TTL 缓存） ----------
@@ -857,6 +906,8 @@ const PRESET_LISTS = {
 }
 
 const SESSION_ID_RE = /^pideck-[a-z0-9]{4,40}$/i
+// 工作台会话额外接受 pi 自建的 UUID（fork/clone 产生），但删除仍只允许 pideck- 前缀
+const PI_SESSION_ID_RE = /^(?:pideck-[a-z0-9]{4,40}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i
 const MCP_SERVER_RE = /^[a-z0-9_][a-z0-9_-]{0,63}$/i
 
 function safeSystemPrompt(raw) {
@@ -907,6 +958,7 @@ function buildPermArgs(tool) {
     }
   } else {
     let allow = list.join(',')
+    if (t.ext === true) allow += ',plan,todo,subagent'
     if (t.mcp === 'servers' && servers.length) allow += ',' + servers.map(x => 'mcp__' + x + '__*').join(',')
     args.push('--tools', allow)
   }
@@ -951,13 +1003,21 @@ function buildArgs(opts) {
   // 防御：-- 之前的选项值不能以 - 开头（否则被 pi 解析为选项）
   const safe = v => (v && !String(v).startsWith('-') && !/[\r\n\0]/.test(String(v))) ? v : ''
   const args = [findPiCli(), '--mode', 'json']
-  const sid = opts.sessionId && SESSION_ID_RE.test(String(opts.sessionId)) ? String(opts.sessionId) : ''
+  const sid = opts.sessionId && PI_SESSION_ID_RE.test(String(opts.sessionId)) ? String(opts.sessionId) : ''
   if (sid) args.push('--session-id', sid)
   else args.push('--no-session')
   if (opts.model && safe(opts.model)) args.push('--model', safe(opts.model))
   if (opts.thinking && safe(opts.thinking)) args.push('--thinking', safe(opts.thinking))
   // 工具 / 资源 / 上下文：全部由精细档位决定
   args.push(...buildPermArgs(opts.tool))
+  // 显式扩展（审批门/Plan/Todo 等）：-ne 只关闭自动发现，显式 -e 仍然生效
+  if (Array.isArray(opts.extensions)) {
+    for (const ext of opts.extensions) {
+      const p = typeof ext === 'string' ? ext.trim() : ''
+      if (!p || p.startsWith('-') || /[\r\n\0]/.test(p)) continue
+      args.push('--extension', p)
+    }
+  }
   // 禁工具时必须替换 system prompt：否则 pi 仍自称 coding assistant 可执行命令，
   // 模型会输出原始工具调用标记（如 <||DSML||>）而非正常回答
   const sp = safeSystemPrompt(opts.systemPrompt)
@@ -1035,11 +1095,11 @@ function getDefaults(cwd) {
   })
 }
 
-// 删除 pi 侧会话文件：~/.pi/agent/sessions/<cwd编码>/<时间戳>_<sessionId>.jsonl
-// 仅接受 pideck- 前缀的合法 id，避免误删其他会话；root 仅供测试注入
+// 删除/定位 pi 侧会话文件：~/.pi/agent/sessions/<cwd编码>/<时间戳>_<sessionId>.jsonl
+// 接受 pideck- 前缀与 fork/clone 产生的 UUID 会话；root 仅供测试注入
 function findPiSession(sessionId, root) {
   const id = String(sessionId || '')
-  if (!SESSION_ID_RE.test(id)) return ''
+  if (!PI_SESSION_ID_RE.test(id)) return ''
   root = root || path.join(agentDir(), 'sessions')
   if (!fs.existsSync(root)) return ''
   const suffix = `_${id}.jsonl`
@@ -1077,7 +1137,7 @@ function safeUnlinkSessionFile(target, realRoot) {
 function deletePiSessions(sessionIds, root) {
   const validIds = [...new Set((Array.isArray(sessionIds) ? sessionIds : [sessionIds])
     .map(x => String(x || ''))
-    .filter(id => SESSION_ID_RE.test(id)))]
+    .filter(id => PI_SESSION_ID_RE.test(id)))]
   if (!validIds.length) return { ok: false, removed: 0, error: 'sessionId 格式不合法' }
   root = root || path.join(agentDir(), 'sessions')
   if (!fs.existsSync(root)) return { ok: true, removed: 0 }
@@ -1290,10 +1350,10 @@ function detectContextFiles(cwd) {
 
 module.exports = {
   PI_INSTALL_CMD,
-  READ_TOOL_NAMES, TOOL_NAMES, SESSION_ID_RE,
+  READ_TOOL_NAMES, TOOL_NAMES, SESSION_ID_RE, PI_SESSION_ID_RE,
   resolvePi, resolvePiAsync, resetPiCache, setPathOverrides, seedResolvedPaths,
   isNodeExecutableName, validateNodeExecutable, validateNodeExecutableAsync, validatePiCliPath, validatePiCliPathAsync,
   makeLineBuffer, pushChunk, makeTextStream, validateCwd, effectiveCwd, resolveCwd,
-  listSkills, listSkillsAsync, skillRoots, parseModelsOutput, listModels, listFiles, listFilesAsync, buildArgs, buildPermArgs, normalizeTool, permFlags, applyLeanSystemPrompt, safeSystemPrompt, detectContextFiles, LEAN_SYSTEM_PROMPT, getDefaults, hasPiSession, deletePiSession, deletePiSessions, getEnv, getEnvAsync, mapPiEvent, agentDir,
+  listSkills, listSkillsAsync, listTemplates, skillRoots, parseModelsOutput, listModels, listFiles, listFilesAsync, buildArgs, buildPermArgs, normalizeTool, permFlags, applyLeanSystemPrompt, safeSystemPrompt, detectContextFiles, LEAN_SYSTEM_PROMPT, getDefaults, hasPiSession, deletePiSession, deletePiSessions, getEnv, getEnvAsync, mapPiEvent, agentDir,
   os, path, fs,
 }

@@ -1,10 +1,12 @@
-// PiDeck 运行调度器：从 preload.js 剥离的进程调度、审计包装、异步模型列表与终端登录逻辑
+// PiDeck 运行调度器：进程调度、并发上限与排队、审计包装、异步模型列表与终端登录
 const childProcess = require('node:child_process')
 const nodeFs = require('node:fs')
 const nodePath = require('node:path')
 const os = require('node:os')
 const defaultCore = require('./pi-core.cjs')
 const { quoteForShell, isValidProviderId } = require('./config.cjs')
+
+const MAX_ACTIVE_RUNS = 2
 
 function toolSummary(t) {
   if (!t) return '无工具'
@@ -33,21 +35,28 @@ function createRunner(deps = {}) {
   const execFile = deps.execFile || childProcess.execFile
   const fs = deps.fs || nodeFs
   const path = deps.path || nodePath
+  const maxActive = deps.maxActive || MAX_ACTIVE_RUNS
+  const prepareRun = deps.prepareRun || (() => ({}))
 
-  let currentChild = null
-  let activeJsonCancel = null
-  let activeRpcCancel = null
+  const activeRuns = new Map() // runId -> { cancel, sessionId, startedAt }
+  const queue = [] // { runId, opts, handlers, canceled, handle }
+  let runSeq = 0
   let _modelsPromise = null
   let _modelsCache = null
   let _modelsAt = 0
   const MODELS_TTL = 60 * 1000
 
   // 包装 handlers：工具级立即落盘，运行结束补一条汇总（幂等收口）
-  function wrapHandlers(opts, handlers, ctx) {
+  function wrapHandlers(opts, handlers, ctx, onSettled) {
     const h = handlers || {}
     const started = new Map()
     let usage = null
     let finished = false
+    const settle = () => {
+      if (finished) return
+      finished = true
+      if (onSettled) onSettled()
+    }
     const base = {
       groupId: (opts && opts.groupId) || '',
       groupName: (opts && opts.groupName) || '',
@@ -58,6 +67,7 @@ function createRunner(deps = {}) {
     return {
       ...h,
       onUsage: u => { usage = u; h.onUsage && h.onUsage(u) },
+      onQueue: info => { h.onQueue && h.onQueue(info) },
       onTool: (phase, name, payload, id) => {
         const key = id || ('name:' + name)
         if (phase === 'start') {
@@ -74,14 +84,14 @@ function createRunner(deps = {}) {
       },
       onDone: payload => {
         if (finished) return
-        finished = true
         auditRecord({ type: 'run', ...base, engine: ctx.engine, usage, aborted: !!(payload && payload.aborted) })
+        settle()
         h.onDone && h.onDone(payload)
       },
       onError: msg => {
         if (finished) return
-        finished = true
         auditRecord({ type: 'run', ...base, engine: ctx.engine, usage, error: String(msg || '') })
+        settle()
         h.onError && h.onError(msg)
       },
     }
@@ -148,41 +158,78 @@ function createRunner(deps = {}) {
     return launchTerminalCommand(cmd)
   }
 
-  function run(opts, handlers) {
-    if (currentChild || activeRpcCancel) throw new Error('已有任务运行中，请先取消')
-    // 禁工具且未开 MCP/扩展的纯文本分组：替换 system prompt，避免模型输出原始工具调用标记
-    opts = core.applyLeanSystemPrompt(opts)
-    const cfg = loadConfig() || {}
-    // RPC 引擎：已预热且无非图片附件时走长驻进程；否则回退 JSON 模式并懒预热
-    const canRpc = !(rpcEngine && rpcEngine.hasNonImageFiles && rpcEngine.hasNonImageFiles(opts.files))
-    // 历史会话只有在常驻进程已持有同一会话时才走 RPC；否则强制单次调用，保证落盘会话续接
-    const rpcHasSession = (canRpc && rpcEngine && rpcEngine.hasSession)
-      ? rpcEngine.hasSession(opts.cwd, opts, opts.sessionId) : false
-    const mustUseJson = !!opts.hasLocalHistory && !rpcHasSession
+  function releaseRun(runId) {
+    activeRuns.delete(runId)
+    pump()
+  }
+
+  function pump() {
+    if (!queue.length) return
+    while (activeRuns.size < maxActive && queue.length) {
+      const item = queue.shift()
+      if (item.canceled) continue
+      queue.forEach((q, i) => {
+        try { q.handlers && q.handlers.onQueue && q.handlers.onQueue({ position: i + 1 }) } catch (_) {}
+      })
+      try {
+        item.handle = startRun(item)
+      } catch (e) {
+        // startRun 已登记并发槽：异常时补释放，避免队列永久卡死
+        activeRuns.delete(item.runId)
+        try { item.handlers && item.handlers.onError && item.handlers.onError(String((e && e.message) || e)) } catch (_) {}
+      }
+      try { item.handlers && item.handlers.onStart && item.handlers.onStart(item.handle) } catch (_) {}
+    }
+  }
+
+  function queueInfo() {
+    return {
+      active: activeRuns.size,
+      max: maxActive,
+      queue: queue.map((q, i) => ({ runId: q.runId, sessionId: q.opts.sessionId || '', position: i + 1 })),
+    }
+  }
+
+  function startRun(item) {
+    const { runId, opts } = item
+    const handlers = item.handlers || {}
     const ctx = { engine: 'json' }
-    const wrapped = wrapHandlers(opts, handlers, ctx)
-    if (cfg.engine === 'rpc' && rpcEngine && canRpc && !mustUseJson) {
-      if (!rpcEngine.isReady(opts.cwd, opts)) {
-        // 懒预热：本条回退 JSON，后台建立长驻进程，下一条新会话起零冷启动
-        try { rpcEngine.prewarm(opts.cwd, opts).catch(() => {}) } catch (_) {}
+    let settled = false
+    const release = () => {
+      if (settled) return
+      settled = true
+      releaseRun(runId)
+    }
+    const wrapped = wrapHandlers(opts, handlers, ctx, release)
+    const record = { cancel: null, sessionId: opts.sessionId || '', startedAt: Date.now() }
+    activeRuns.set(runId, record)
+
+    const safeOpts = core.applyLeanSystemPrompt(opts)
+    let prepared = {}
+    try { prepared = prepareRun(safeOpts) || {} } catch (_) { prepared = {} }
+    const cfg = loadConfig() || {}
+    const canRpc = !(rpcEngine && rpcEngine.hasNonImageFiles && rpcEngine.hasNonImageFiles(safeOpts.files))
+    const rpcHasSession = (canRpc && rpcEngine && rpcEngine.hasSession)
+      ? rpcEngine.hasSession(safeOpts.cwd, safeOpts, safeOpts.sessionId) : false
+    const mustUseJson = !!safeOpts.hasLocalHistory && !rpcHasSession
+
+    // 工作台显式要求 RPC（审批门/压缩/fork 依赖常驻进程），其余场景尊重旧 engine 偏好
+    const wantRpc = safeOpts.requireRpc === true || cfg.engine === 'rpc'
+    if (wantRpc && rpcEngine && canRpc && !mustUseJson) {
+      if (!rpcEngine.isReady(safeOpts.cwd, safeOpts)) {
+        // 懒预热：本条回退 JSON，后台建立长驻进程，下一条起零冷启动
+        try { rpcEngine.prewarm(safeOpts.cwd, safeOpts).catch(() => {}) } catch (_) {}
       } else {
         try {
-          const clearActive = () => { if (activeRpcCancel === doCancel) activeRpcCancel = null }
-          let rpcHandle = null
-          const doCancel = () => {
-            clearActive()
-            if (rpcHandle && rpcHandle.cancel) rpcHandle.cancel()
-          }
-          activeRpcCancel = doCancel
           ctx.engine = 'rpc'
-          rpcHandle = rpcEngine.prompt(opts.cwd, opts, {
+          const handle = rpcEngine.prompt(safeOpts.cwd, safeOpts, {
             ...wrapped,
-            onDone: payload => { clearActive(); wrapped.onDone && wrapped.onDone(payload) },
-            onError: msg => { clearActive(); wrapped.onError && wrapped.onError(msg) },
+            onDone: payload => { wrapped.onDone && wrapped.onDone(payload) },
+            onError: msg => { wrapped.onError && wrapped.onError(msg) },
           })
-          return { cancel: doCancel, mode: 'rpc' }
+          record.cancel = handle.cancel
+          return { runId, cancel: handle.cancel, mode: 'rpc', queued: false, ...prepared }
         } catch (_) {
-          activeRpcCancel = null
           // RPC 不可用，静默回退 JSON
         }
       }
@@ -190,24 +237,27 @@ function createRunner(deps = {}) {
 
     ctx.engine = 'json'
     // 该会话是否已落盘：RPC 产生历史没有磁盘文件，回退 JSON 时模型看不到旧上下文
-    const sessionResumed = mustUseJson && core.hasPiSession ? core.hasPiSession(opts.sessionId) : true
-    const { node } = core.resolvePi()
-    const args = core.buildArgs(opts)
-
-    const child = spawn(node, args, {
-      cwd: core.effectiveCwd(opts.cwd),
-      env: { ...process.env },
-      windowsHide: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
-    currentChild = child
+    const sessionResumed = mustUseJson && core.hasPiSession ? core.hasPiSession(safeOpts.sessionId) : true
+    let child
+    try {
+      const { node } = core.resolvePi()
+      const args = core.buildArgs(safeOpts)
+      child = spawn(node, args, {
+        cwd: core.effectiveCwd(safeOpts.cwd),
+        env: { ...process.env },
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+    } catch (e) {
+      // 启动前同步失败也必须释放并发槽，否则连续失败会占满队列
+      release()
+      wrapped.onError && wrapped.onError('启动 pi 失败：' + String((e && e.message) || e))
+      return { runId, cancel: () => {}, mode: 'json', queued: false, ...prepared }
+    }
 
     const buf = core.makeLineBuffer()
-    let settled = false
     let aborted = false
     const finish = (payload) => {
-      if (settled) return
-      settled = true
       wrapped.onDone && wrapped.onDone(payload)
     }
 
@@ -225,71 +275,101 @@ function createRunner(deps = {}) {
     })
 
     let timer = null
-    const release = () => {
-      if (timer) { clearTimeout(timer); timer = null }
-      if (currentChild === child) currentChild = null
-      if (activeJsonCancel === doJsonCancel) activeJsonCancel = null
-    }
     const doJsonCancel = () => {
       aborted = true
-      release()
+      if (timer) { clearTimeout(timer); timer = null }
       try { child.kill() } catch (_) {}
+      finish({ aborted: true })
     }
-    activeJsonCancel = doJsonCancel
+    record.cancel = doJsonCancel
     child.on('error', err => {
-      settled = true
-      release()
+      if (timer) { clearTimeout(timer); timer = null }
       wrapped.onError && wrapped.onError(String(err && err.message || err))
     })
     child.on('close', code => {
-      release()
-      if (!settled) {
-        if (aborted) finish({ aborted: true })
-        else {
-          settled = true
-          const msg = stderr.trim()
-          wrapped.onError && wrapped.onError(msg ? `pi 退出（code ${code}）：${msg.slice(-1200)}` : `pi 退出（code ${code}）`)
-        }
-      } else {
-        wrapped.onClose && wrapped.onClose(code)
-      }
+      if (timer) { clearTimeout(timer); timer = null }
+      if (aborted) return
+      if (settled) return
+      const msg = stderr.trim()
+      wrapped.onError && wrapped.onError(msg ? `pi 退出（code ${code}）：${msg.slice(-1200)}` : `pi 退出（code ${code}）`)
     })
 
     // watchdog：15 分钟无结束则强杀
     timer = setTimeout(() => {
       if (!settled) {
-        settled = true
         aborted = true
-        release()
         try { child.kill() } catch (_) {}
         wrapped.onError && wrapped.onError('pi 运行超时（15 分钟），已终止')
       }
     }, 15 * 60 * 1000)
     if (timer.unref) timer.unref()
 
-    return {
-      cancel: doJsonCancel,
-      mode: 'json',
-      sessionResumed,
-    }
+    return { runId, cancel: doJsonCancel, mode: 'json', sessionResumed, queued: false, ...prepared }
   }
 
-  function cancel() {
-    if (activeRpcCancel) {
-      const fn = activeRpcCancel
-      activeRpcCancel = null
-      try { fn(); return true } catch (_) { return false }
+  function run(opts, handlers) {
+    const o = core.applyLeanSystemPrompt(opts || {})
+    const h = handlers || {}
+    const runId = 'run-' + (++runSeq)
+    const item = { runId, opts: o, handlers: h, canceled: false, handle: null }
+
+    if (activeRuns.size >= maxActive) {
+      queue.push(item)
+      const position = queue.length
+      try { h.onQueue && h.onQueue({ position }) } catch (_) {}
+      return {
+        runId,
+        queued: true,
+        position,
+        mode: 'queued',
+        cancel: () => {
+          item.canceled = true
+          const i = queue.indexOf(item)
+          if (i >= 0) queue.splice(i, 1)
+          if (item.handle && item.handle.cancel) { try { item.handle.cancel() } catch (_) {} }
+          return true
+        },
+      }
     }
-    if (activeJsonCancel) {
-      const fn = activeJsonCancel
-      try { fn(); return true } catch (_) { return false }
-    }
-    if (!currentChild) return false
-    const child = currentChild
-    // 立即释放引用：kill 到 close 有延迟，期间用户再发送会被误判为"任务运行中"
-    currentChild = null
-    try { child.kill(); return true } catch (_) { return false }
+    const handle = startRun(item)
+    item.handle = handle
+    return handle
   }
+
+  function cancel(runId) {
+    if (runId) {
+      for (const item of queue) {
+        if (item.runId === runId) {
+          item.canceled = true
+          const i = queue.indexOf(item)
+          if (i >= 0) queue.splice(i, 1)
+          pumpQueuedPositions()
+          return true
+        }
+      }
+      const rec = activeRuns.get(runId)
+      if (rec && rec.cancel) {
+        try { rec.cancel(); return true } catch (_) { return false }
+      }
+      return false
+    }
+    // 全局停止：清空队列并取消所有运行
+    let any = false
+    for (const item of queue) { item.canceled = true; any = true }
+    queue.length = 0
+    for (const [, rec] of activeRuns) {
+      if (rec.cancel) { try { rec.cancel(); any = true } catch (_) {} }
+    }
+    return any
+  }
+
+  function pumpQueuedPositions() {
+    queue.forEach((q, i) => {
+      try { q.handlers && q.handlers.onQueue && q.handlers.onQueue({ position: i + 1 }) } catch (_) {}
+    })
+  }
+
+  function stopAll() { return cancel() }
 
   function resetModelsCache() {
     _modelsCache = null
@@ -319,7 +399,11 @@ function createRunner(deps = {}) {
     return _modelsPromise
   }
 
-  return { run, cancel, listModelsAsync, resetModelsCache, openInstallTerminal, openLoginTerminal, wrapHandlers }
+  return {
+    run, cancel, stopAll, queueInfo,
+    listModelsAsync, resetModelsCache, openInstallTerminal, openLoginTerminal, wrapHandlers,
+    _activeRuns: activeRuns, _queue: queue,
+  }
 }
 
 module.exports = {

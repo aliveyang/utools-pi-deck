@@ -52,10 +52,61 @@ function getRunnerMod() {
   return _runnerMod
 }
 
+let _quickConfigLoaded = false
+let _quickConfigMod = null
+function getQuickConfigMod() {
+  if (!_quickConfigLoaded) {
+    _quickConfigLoaded = true
+    _quickConfigMod = loadShared('quick-config.cjs')
+  }
+  return _quickConfigMod
+}
+
+let _quickApiLoaded = false
+let _quickApiMod = null
+function getQuickApiMod() {
+  if (!_quickApiLoaded) {
+    _quickApiLoaded = true
+    _quickApiMod = loadShared('quick-api.cjs')
+  }
+  return _quickApiMod
+}
+
+let _wbStoreLoaded = false
+let _wbStoreMod = null
+function getWbStoreMod() {
+  if (!_wbStoreLoaded) {
+    _wbStoreLoaded = true
+    _wbStoreMod = loadShared('workbench-store.cjs')
+  }
+  return _wbStoreMod
+}
+
+let _mcpStoreLoaded = false
+let _mcpStoreMod = null
+function getMcpStoreMod() {
+  if (!_mcpStoreLoaded) {
+    _mcpStoreLoaded = true
+    _mcpStoreMod = loadShared('mcp-store.cjs')
+  }
+  return _mcpStoreMod
+}
+
+let _gitToolsLoaded = false
+let _gitToolsMod = null
+function getGitToolsMod() {
+  if (!_gitToolsLoaded) {
+    _gitToolsLoaded = true
+    _gitToolsMod = loadShared('git-tools.cjs')
+  }
+  return _gitToolsMod
+}
+
 const fs = require('node:fs')
 const path = require('node:path')
 const os = require('node:os')
 const { Buffer } = require('node:buffer')
+const { execFile } = require('node:child_process')
 
 if (!core || !localStoreMod) {
   const errMsg = coreErr || 'shared 模块加载失败'
@@ -69,6 +120,10 @@ if (!core || !localStoreMod) {
     readLocal: (_k, fb) => fb, readLocalAsync: (_k, fb) => Promise.resolve(fb), writeLocal: () => false,
     prewarmRpc: () => Promise.resolve(false), stopRpc: () => {}, getRpcDefaults: () => null,
     listSkillsAsync: () => Promise.resolve([]),
+    listTemplatesAsync: () => Promise.resolve([]),
+    skillStateAsync: () => Promise.resolve({ ok: false, error: 'pi-core 加载失败', approved: [], roots: [], skills: [] }),
+    pickSkillDir: () => ({ ok: false, error: 'pi-core 加载失败' }),
+    removeSkillDir: () => ({ ok: false, error: 'pi-core 加载失败' }),
     listModelsAsync: () => Promise.resolve([]),
     listFilesAsync: () => Promise.resolve([]),
     detectContextFiles: () => [], getDefaults: () => Promise.resolve({}),
@@ -79,6 +134,20 @@ if (!core || !localStoreMod) {
     openExternal: () => false, openPath: () => false,
     run: () => { throw new Error('pi-core 加载失败：' + errMsg) },
     cancel: () => {}, saveImage: () => { throw new Error('pi-core 加载失败') },
+    cancelRun: () => false, stopAllRuns: () => false,
+    stopSessionRpc: () => false,
+    cancelSubagent: () => Promise.reject(new Error('pi-core 加载失败')),
+    hasPiSessionFile: () => false,
+    auditRollback: () => false,
+    auditExtensionChange: () => false,
+    storageUsageAsync: () => Promise.resolve({ ok: false, total: 0, items: [] }),
+    getQueueState: () => ({ active: 0, max: 2, queue: [] }),
+    respondExtensionUi: () => false,
+    workbenchCommand: () => Promise.reject(new Error('pi-core 加载失败')),
+    mcpListAsync: () => Promise.resolve({ ok: false, error: 'pi-core 加载失败', servers: [] }),
+    mcpSaveAsync: () => Promise.resolve({ ok: false, error: 'pi-core 加载失败' }),
+    mcpRemoveAsync: () => Promise.resolve({ ok: false, error: 'pi-core 加载失败' }),
+    mcpTestAsync: () => Promise.resolve({ ok: false, error: 'pi-core 加载失败' }),
     deleteImages: () => 0, clearImages: () => 0,
     pickFolder: () => null, pickFiles: () => null,
     pickExecutable: () => ({ ok: false, error: 'pi-core 加载失败' }),
@@ -94,6 +163,27 @@ if (!core || !localStoreMod) {
     configAuthCheck: () => Promise.resolve({ status: 'unavailable' }),
     configLoginCommand: () => '',
     openTerminalForProvider: () => false,
+    quickState: () => ({ version: 1, activeId: '', providers: [], presets: [] }),
+    quickSaveProvider: () => ({ ok: false, error: 'quick 模块加载失败' }),
+    quickRemoveProvider: () => ({ ok: false, error: 'quick 模块加载失败' }),
+    quickRemoveKey: () => ({ ok: false, error: 'quick 模块加载失败' }),
+    quickSetActive: () => ({ ok: false, error: 'quick 模块加载失败' }),
+    quickListModels: () => Promise.resolve({ ok: false, error: 'quick 模块加载失败' }),
+    quickTest: () => Promise.resolve({ ok: false, error: 'quick 模块加载失败' }),
+    quickChat: () => ({ cancel: () => {}, unsupported: true }),
+    quickImage: () => Promise.resolve({ ok: false, error: 'quick 模块加载失败' }),
+    quickCancelImage: () => false,
+    quickReadImage: () => '',
+    quickSaveImageAs: () => ({ ok: false, error: 'quick 模块加载失败' }),
+    wbList: () => [],
+    wbGet: () => null,
+    wbSave: () => false,
+    wbRemove: () => null,
+    wbClear: () => [],
+    gitRepo: () => false,
+    gitSummary: () => ({ ok: false, notGit: true }),
+    gitRollbackFile: () => ({ ok: false, notGit: true }),
+    gitRollbackRound: () => ({ ok: false, notGit: true }),
   }
 } else {
   boot()
@@ -149,6 +239,148 @@ function boot() {
       asyncCleanup: true,
     })
     return _storeInstance
+  }
+
+  // 快速模式：供应商配置与本机 API 客户端（Key 只在本进程内使用）
+  let _quickConfigInstance = null
+  function getQuickConfig() {
+    if (_quickConfigInstance) return _quickConfigInstance
+    const mod = getQuickConfigMod()
+    if (!mod) return null
+    const { localRoot } = getPluginRoots()
+    const file = localRoot ? path.join(localRoot, 'quick.json') : path.join(os.homedir(), '.pideck', 'quick.json')
+    _quickConfigInstance = mod.createQuickConfig({ file })
+    return _quickConfigInstance
+  }
+  let _quickApiInstance = null
+  function getQuickApi() {
+    if (_quickApiInstance) return _quickApiInstance
+    const mod = getQuickApiMod()
+    if (!mod) return null
+    _quickApiInstance = mod.createQuickApi()
+    return _quickApiInstance
+  }
+  let _quickImageControl = null
+
+  // 工作台本地会话存储（全文与索引只在本机插件数据目录，不同步）
+  let _wbStoreInstance = null
+  function getWbStore() {
+    if (_wbStoreInstance) return _wbStoreInstance
+    const mod = getWbStoreMod()
+    if (!mod) return null
+    const { localRoot } = getPluginRoots()
+    const root = localRoot ? path.join(localRoot, 'workbench') : path.join(os.homedir(), '.pideck', 'workbench')
+    _wbStoreInstance = mod.createWorkbenchStore({ root })
+    return _wbStoreInstance
+  }
+
+  function getMcpStore(cwd) {
+    const mod = getMcpStoreMod()
+    if (!mod) return null
+    try {
+      return mod.createMcpStore({ agentDir: core.agentDir(), cwd })
+    } catch (_) {
+      return null
+    }
+  }
+
+  // 工作台内置扩展：审批门随包分发（-ne 只关自动发现，显式 --extension 仍生效）
+  let _pluginRootPath = null
+  function getPluginRootPath() {
+    if (_pluginRootPath !== null) return _pluginRootPath
+    _pluginRootPath = ''
+    try {
+      if (typeof require.resolve === 'function') {
+        const resolved = require.resolve('./shared/pi-core.cjs')
+        if (resolved) { _pluginRootPath = path.dirname(path.dirname(resolved)); return _pluginRootPath }
+      }
+    } catch (_) {}
+    try {
+      if (typeof __dirname === 'string' && __dirname) _pluginRootPath = __dirname
+    } catch (_) {}
+    return _pluginRootPath
+  }
+  function extensionFile(name) {
+    const root = getPluginRootPath()
+    if (!root) return ''
+    for (const dir of [path.join(root, 'extensions'), path.join(root, 'public', 'extensions')]) {
+      try {
+        const p = path.join(dir, name)
+        if (fs.existsSync(p)) return p
+      } catch (_) {}
+    }
+    return ''
+  }
+  function getApprovalExtensionPath() {
+    return extensionFile('pideck-approval.js')
+  }
+  function getBuiltinExtensionPaths() {
+    return ['pideck-plan.js', 'pideck-todo.js', 'pideck-subagent.js']
+      .map(extensionFile)
+      .filter(Boolean)
+  }
+  function workbenchExtensions(tool) {
+    const approval = getApprovalExtensionPath()
+    const list = approval ? [approval] : []
+    // 分组显式开启「扩展」时才加载 Plan/Todo/Subagent，避免默认扩大能力面
+    if (tool && tool.ext === true) list.push(...getBuiltinExtensionPaths())
+    return list
+  }
+
+  const CHECKPOINT_TOOLS = new Set(['edit', 'write', 'bash', 'powershell'])
+  function needsCheckpoint(tool) {
+    const t = tool || {}
+    if ((t.list || []).some(n => CHECKPOINT_TOOLS.has(n))) return true
+    if (t.mcp === 'all') return true
+    if (t.mcp === 'servers' && String(t.mcpServers || '').trim()) return true
+    return !!t.ext
+  }
+  function getGitTools() {
+    const mod = getGitToolsMod()
+    return mod || null
+  }
+  function gitTrashDir() {
+    const { localRoot } = getPluginRoots()
+    return localRoot ? path.join(localRoot, 'trash') : path.join(os.homedir(), '.pideck', 'trash')
+  }
+  // 快照中的 ref 只允许 7-40 位十六进制，防止渲染层传入 git 选项
+  function sanitizeSnapshot(snap) {
+    const s = (snap && typeof snap === 'object') ? snap : {}
+    const hex = v => (typeof v === 'string' && /^[0-9a-f]{7,40}$/i.test(v)) ? v : ''
+    return { ok: true, head: hex(s.head), stash: hex(s.stash), at: Number(s.at) || 0 }
+  }
+
+  function sanitizeQuickMessages(messages) {
+    if (!Array.isArray(messages)) return null
+    const out = []
+    for (const m of messages.slice(0, 100)) {
+      if (!m || typeof m !== 'object') continue
+      const role = m.role === 'system' || m.role === 'assistant' ? m.role : 'user'
+      if (typeof m.content === 'string') {
+        if (m.content.length > 200000) return null
+        out.push({ role, content: m.content })
+      } else if (Array.isArray(m.content)) {
+        const parts = []
+        for (const p of m.content.slice(0, 10)) {
+          if (!p || typeof p !== 'object') continue
+          if (p.type === 'text' && typeof p.text === 'string') {
+            parts.push({ type: 'text', text: p.text.slice(0, 100000) })
+          } else if (p.type === 'image_url' && p.image_url && typeof p.image_url.url === 'string' && /^data:image\//i.test(p.image_url.url)) {
+            if (p.image_url.url.length <= 30 * 1024 * 1024) parts.push({ type: 'image_url', image_url: { url: p.image_url.url } })
+          }
+        }
+        if (parts.length) out.push({ role, content: parts })
+      }
+    }
+    return out
+  }
+
+  function quickProviderOrError(providerId) {
+    const cfg = getQuickConfig()
+    if (!cfg) return { error: '快速模式配置模块加载失败' }
+    const provider = cfg.getSecret(providerId)
+    if (!provider) return { error: '供应商不存在，请先在设置中配置' }
+    return { provider }
   }
 
   // 渲染层可访问的缓存与本机状态 key 白名单（禁止读写内部路径/任意膨胀数据）
@@ -314,6 +546,14 @@ function boot() {
       auditRecord,
       loadConfig: () => st.loadConfig(),
       tempDir: tempRoot || os.tmpdir(),
+      prepareRun: opts => {
+        const git = getGitTools()
+        if (!git || !needsCheckpoint(opts && opts.tool)) return {}
+        try {
+          const snap = git.snapshot(opts.cwd)
+          return snap && snap.ok ? { gitSnapshot: snap } : {}
+        } catch (_) { return {} }
+      },
     })
     return _runnerInstance
   }
@@ -392,6 +632,66 @@ function boot() {
     } catch (_) {}
     return out
   }
+
+  // 自定义技能目录：只能通过原生目录选择器登记，持久化到本机 config.json
+  const MAX_APPROVED_SKILL_DIRS = 20
+  let _approvedSkillDirs = null
+  function getApprovedSkillDirs() {
+    if (_approvedSkillDirs) return _approvedSkillDirs
+    _approvedSkillDirs = []
+    try {
+      const cfg = getStore().loadConfig() || {}
+      if (Array.isArray(cfg.approvedSkillDirs)) {
+        for (const d of cfg.approvedSkillDirs) {
+          if (typeof d === 'string' && d.trim()) _approvedSkillDirs.push(d.trim())
+        }
+      }
+    } catch (_) {}
+    return _approvedSkillDirs
+  }
+  function persistApprovedSkillDirs(list) {
+    const next = [...new Set((list || []).filter(x => typeof x === 'string' && x.trim()))].slice(0, MAX_APPROVED_SKILL_DIRS)
+    getStore().saveConfig({ approvedSkillDirs: next })
+    _approvedSkillDirs = next
+    return next
+  }
+  function containsSkillMd(dir) {
+    try { if (fs.existsSync(path.join(dir, 'SKILL.md'))) return true } catch (_) {}
+    try {
+      for (const name of fs.readdirSync(dir)) {
+        const child = path.join(dir, name)
+        try {
+          if (fs.statSync(child).isDirectory() && fs.existsSync(path.join(child, 'SKILL.md'))) return true
+        } catch (_) {}
+      }
+    } catch (_) {}
+    return false
+  }
+  function pickSkillDir() {
+    if (!window.utools || !window.utools.showOpenDialog) return { ok: false, error: '当前环境不支持选择文件夹' }
+    const r = window.utools.showOpenDialog({
+      title: '选择技能目录（含 SKILL.md 或技能子目录）',
+      defaultPath: os.homedir(),
+      properties: ['openDirectory'],
+    })
+    const picked = r && r[0] ? r[0] : ''
+    if (!picked) return { ok: false, canceled: true }
+    let real = ''
+    try { real = fs.realpathSync(picked) } catch (_) { return { ok: false, error: '目录不可访问' } }
+    try { if (!fs.statSync(real).isDirectory()) return { ok: false, error: '请选择文件夹' } } catch (_) {
+      return { ok: false, error: '目录不可访问' }
+    }
+    if (!containsSkillMd(real)) return { ok: false, error: '该目录中未发现 SKILL.md（技能目录或包含技能子目录的集合目录）' }
+    const list = [real, ...getApprovedSkillDirs().filter(d => d !== real)]
+    const next = persistApprovedSkillDirs(list)
+    return { ok: true, path: real, approved: next }
+  }
+  function removeSkillDir(dir) {
+    const target = typeof dir === 'string' ? dir.trim() : ''
+    if (!target) return { ok: false, error: '目录无效' }
+    const next = persistApprovedSkillDirs(getApprovedSkillDirs().filter(d => d !== target))
+    return { ok: true, approved: next }
+  }
   function resolveAllowedWorkspaceCwd(cwd, opts) {
     const raw = typeof cwd === 'string' ? cwd.trim() : ''
     if (!raw) return (opts && opts.allowEmpty) ? '' : core.resolveCwd('')
@@ -458,7 +758,7 @@ function boot() {
 
   function filterAllowedSkillPaths(skillPaths, safeCwd) {
     if (!Array.isArray(skillPaths) || !skillPaths.length) return []
-    const roots = core.skillRoots ? core.skillRoots(safeCwd) : []
+    const roots = [...(core.skillRoots ? core.skillRoots(safeCwd) : []), ...getApprovedSkillDirs()]
     const realRoots = []
     for (const r of roots) {
       try { realRoots.push(fs.realpathSync(r)) } catch (_) {}
@@ -469,7 +769,7 @@ function boot() {
       discoveredDirs = new Set()
       if (core.listSkills) {
         try {
-          for (const sk of (core.listSkills(safeCwd) || [])) {
+          for (const sk of (core.listSkills(safeCwd, getApprovedSkillDirs()) || [])) {
             if (!sk || !sk.dir) continue
             try {
               const realSk = fs.realpathSync(sk.dir)
@@ -524,7 +824,8 @@ function boot() {
       persistApprovedWorkspace(realPicked)
       return realPicked
     }
-    return picked
+    // 校验失败与用户取消一样返回 null，避免渲染层把未授权目录当作已选
+    return null
   }
 
   function pickFiles() {
@@ -649,9 +950,168 @@ function boot() {
       const nextTool = (o.tool && typeof o.tool === 'object')
         ? { ...o.tool, skillPaths: filterAllowedSkillPaths(o.tool.skillPaths, safeCwd) }
         : o.tool
-      return getRunner().run({ ...o, cwd: safeCwd, files: safeFiles, tool: nextTool }, handlers)
+      return getRunner().run({ ...o, cwd: safeCwd, files: safeFiles, tool: nextTool, extensions: workbenchExtensions(nextTool) }, handlers)
     },
     cancel: () => (_runnerInstance ? _runnerInstance.cancel() : false),
+    cancelRun: id => (_runnerInstance ? _runnerInstance.cancel(id) : false),
+    stopAllRuns: () => (_runnerInstance ? _runnerInstance.stopAll() : false),
+    getQueueState: () => (_runnerInstance ? _runnerInstance.queueInfo() : { active: 0, max: 2, queue: [] }),
+    respondExtensionUi: (id, payload, meta) => {
+      const eng = getRpcEngine()
+      if (!eng || !eng.respondUi) return false
+      const ok = eng.respondUi(id, payload)
+      if (ok && meta && typeof meta === 'object') {
+        auditRecord({
+          type: 'approval',
+          sessionId: String(meta.sessionId || '').slice(0, 80),
+          cwd: String(meta.cwd || '').slice(0, 300),
+          tool: String(meta.tool || '').slice(0, 40),
+          title: String(meta.title || '').slice(0, 300),
+          decision: String(meta.decision || '').slice(0, 20),
+        })
+      }
+      return ok
+    },
+    // MCP 管理：直接读写 mcp.json（不执行服务器命令）；列表额外用 pi 读取连接状态
+    mcpListAsync: cwd => {
+      const safeCwd = resolveAllowedWorkspaceCwd(cwd, { allowEmpty: true })
+      if (safeCwd === null) return Promise.resolve({ ok: false, error: '工作目录尚未授权', servers: [] })
+      const store = getMcpStore(safeCwd || core.resolveCwd(''))
+      let configured = []
+      let storeError = ''
+      if (store) {
+        try { configured = store.list() } catch (e) { storeError = String((e && e.message) || e) }
+      }
+      // 固定只读命令，不接受渲染层参数，仅用于补充连接状态与工具列表
+      return ensurePiConfiguredAsync()
+        .then(() => core.resolvePi())
+        .then(({ node, cli }) => new Promise(resolve => {
+          execFile(node, [cli, 'mcp', 'list', '--json'], {
+            cwd: safeCwd || core.resolveCwd(''), windowsHide: true, timeout: 30000, maxBuffer: 4 * 1024 * 1024,
+          }, (err, stdout, stderr) => {
+            let live = []
+            const text = String(stdout || '').trim()
+            if (text) {
+              const tryParse = s => {
+                try {
+                  const d = JSON.parse(s)
+                  return Array.isArray(d) ? d : (Array.isArray(d.servers) ? d.servers : null)
+                } catch (_) { return null }
+              }
+              live = tryParse(text) || []
+              if (!live.length) {
+                const start = Math.min(...[text.indexOf('{'), text.indexOf('[')].filter(i => i >= 0))
+                if (Number.isFinite(start)) live = tryParse(text.slice(start)) || []
+              }
+            }
+            const byName = new Map(configured.map(s => [s.name, s]))
+            for (const s of live) {
+              const name = s && (s.name || s.id || s.server)
+              if (!name) continue
+              byName.set(name, { ...(byName.get(name) || {}), ...s, name, scope: s.scope || (byName.get(name) || {}).scope || 'global' })
+            }
+            resolve({
+              ok: true,
+              servers: [...byName.values()],
+              error: storeError || (err ? String(stderr || (err && err.message) || '').slice(0, 500) : ''),
+            })
+          })
+        }))
+        .catch(e => ({ ok: configured.length > 0, servers: configured, error: storeError || String((e && e.message) || e) }))
+    },
+    mcpSaveAsync: (input, cwd) => {
+      const safeCwd = resolveAllowedWorkspaceCwd(cwd, { allowEmpty: true })
+      if (safeCwd === null) return Promise.resolve({ ok: false, error: '工作目录尚未授权' })
+      const store = getMcpStore(safeCwd || core.resolveCwd(''))
+      if (!store) return Promise.resolve({ ok: false, error: 'MCP 配置模块加载失败' })
+      try {
+        const server = store.save(input || {})
+        return Promise.resolve({ ok: true, server })
+      } catch (e) {
+        return Promise.resolve({ ok: false, error: String((e && e.message) || e) })
+      }
+    },
+    mcpRemoveAsync: (name, local, cwd) => {
+      const safeCwd = resolveAllowedWorkspaceCwd(cwd, { allowEmpty: true })
+      if (safeCwd === null) return Promise.resolve({ ok: false, error: '工作目录尚未授权' })
+      const store = getMcpStore(safeCwd || core.resolveCwd(''))
+      if (!store) return Promise.resolve({ ok: false, error: 'MCP 配置模块加载失败' })
+      try {
+        const removed = store.remove(name, local === true)
+        return Promise.resolve({ ok: true, removed })
+      } catch (e) {
+        return Promise.resolve({ ok: false, error: String((e && e.message) || e) })
+      }
+    },
+    // 测试单个 MCP 服务器：用固定只读的 pi mcp list --json 读取该服务器的连接状态与工具
+    mcpTestAsync: (name, cwd) => {
+      const id = String(name || '').trim()
+      if (!/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(id)) return Promise.resolve({ ok: false, error: '服务名不合法' })
+      const safeCwd = resolveAllowedWorkspaceCwd(cwd, { allowEmpty: true })
+      if (safeCwd === null) return Promise.resolve({ ok: false, error: '工作目录尚未授权' })
+      return ensurePiConfiguredAsync()
+        .then(() => core.resolvePi())
+        .then(({ node, cli }) => new Promise(resolve => {
+          execFile(node, [cli, 'mcp', 'list', '--json'], {
+            cwd: safeCwd || core.resolveCwd(''), windowsHide: true, timeout: 30000, maxBuffer: 4 * 1024 * 1024,
+          }, (err, stdout, stderr) => {
+            const text = String(stdout || '').trim()
+            let servers = []
+            if (text) {
+              try { const d = JSON.parse(text); servers = Array.isArray(d) ? d : (Array.isArray(d.servers) ? d.servers : []) } catch (_) {
+                const start = Math.min(...[text.indexOf('{'), text.indexOf('[')].filter(i => i >= 0))
+                if (Number.isFinite(start)) {
+                  try { const d = JSON.parse(text.slice(start)); servers = Array.isArray(d) ? d : (Array.isArray(d.servers) ? d.servers : []) } catch (_) {}
+                }
+              }
+            }
+            const s = servers.find(x => x && (x.name || x.id || x.server) === id)
+            if (!s) {
+              const msg = err ? String(stderr || (err && err.message) || '测试失败').slice(0, 800) : '服务器未在 pi 配置中（保存后需重新测试）'
+              return resolve({ ok: false, error: msg })
+            }
+            const state = s.state || s.status || (s.error ? 'error' : 'unknown')
+            const tools = Array.isArray(s.tools) ? s.tools : []
+            const ok = state === 'connected' || state === 'ready' || (tools.length > 0 && !s.error)
+            resolve({ ok, state, tools, error: s.error || (ok ? '' : '连接状态：' + state) })
+          })
+        }))
+        .catch(e => ({ ok: false, error: String((e && e.message) || e) }))
+    },
+    // 工作台 RPC 控制命令白名单：steer / 压缩 / fork / clone / 统计 / 重命名
+    workbenchCommand: (cwd, flags, command, args) => {
+      const safeCwd = resolveAllowedWorkspaceCwd(cwd)
+      if (!safeCwd) return Promise.reject(new Error('工作目录尚未在本机授权'))
+      const f = (flags && typeof flags === 'object') ? flags : {}
+      const sid = typeof f.sessionId === 'string' && core.PI_SESSION_ID_RE.test(f.sessionId) ? f.sessionId : ''
+      if (!sid) return Promise.reject(new Error('会话 ID 无效'))
+      const ALLOWED = new Set(['get_session_stats', 'compact', 'get_fork_messages', 'fork', 'clone', 'steer', 'follow_up', 'abort', 'set_session_name', 'get_state'])
+      const type = String(command || '')
+      if (!ALLOWED.has(type)) return Promise.reject(new Error('不支持的 RPC 命令'))
+      const a = (args && typeof args === 'object') ? args : {}
+      const cmd = { type }
+      if (type === 'fork') {
+        const entryId = typeof a.entryId === 'string' ? a.entryId.trim() : ''
+        if (!entryId || entryId.length > 128 || /[\r\n\0]/.test(entryId)) return Promise.reject(new Error('entryId 无效'))
+        cmd.entryId = entryId
+      }
+      if (type === 'compact' && typeof a.customInstructions === 'string' && a.customInstructions.trim()) {
+        cmd.customInstructions = a.customInstructions.trim().slice(0, 2000)
+      }
+      if ((type === 'steer' || type === 'follow_up') && typeof a.message === 'string' && a.message.trim()) {
+        cmd.message = a.message.trim().slice(0, 20000)
+      }
+      if (type === 'set_session_name' && typeof a.name === 'string') {
+        cmd.name = a.name.trim().slice(0, 60)
+      }
+      const tool = (f.tool && typeof f.tool === 'object')
+        ? { ...f.tool, skillPaths: filterAllowedSkillPaths(f.tool.skillPaths, safeCwd) }
+        : undefined
+      const safeFlags = core.applyLeanSystemPrompt({ tool, sessionId: sid, systemPrompt: '', extensions: workbenchExtensions(tool) })
+      const eng = getRpcEngine()
+      if (!eng || !eng.command) return Promise.reject(new Error('RPC 引擎未加载'))
+      return eng.command(safeCwd, safeFlags, cmd)
+    },
     saveImage: dataUrl => getStore().saveImage(dataUrl),
     deleteImages: paths => getStore().deleteImages(paths),
     clearImages: () => getStore().clearImages(),
@@ -663,7 +1123,22 @@ function boot() {
     listSkillsAsync: cwd => {
       const safe = resolveAllowedWorkspaceCwd(cwd, { allowEmpty: true })
       if (safe === null) return Promise.resolve([])
-      return core.listSkillsAsync(safe)
+      return core.listSkillsAsync(safe, getApprovedSkillDirs())
+    },
+    skillStateAsync: cwd => {
+      const safe = resolveAllowedWorkspaceCwd(cwd, { allowEmpty: true })
+      if (safe === null) return Promise.resolve({ ok: false, error: '工作目录尚未授权', approved: [], roots: [], skills: [] })
+      const approved = getApprovedSkillDirs().slice()
+      return core.listSkillsAsync(safe, approved)
+        .then(skills => ({ ok: true, approved, roots: core.skillRoots(safe), skills }))
+        .catch(e => ({ ok: false, error: String((e && e.message) || e), approved, roots: [], skills: [] }))
+    },
+    pickSkillDir,
+    removeSkillDir,
+    listTemplatesAsync: cwd => {
+      const safe = resolveAllowedWorkspaceCwd(cwd, { allowEmpty: true })
+      if (safe === null) return Promise.resolve([])
+      return Promise.resolve(core.listTemplates(safe))
     },
     listModelsAsync: opts => ensurePiConfiguredAsync().then(() => getRunner().listModelsAsync(opts)),
     listFilesAsync: (cwd, query) => {
@@ -695,6 +1170,246 @@ function boot() {
     saveTextFile,
     openExternal,
     openPath,
+    // 快速模式：配置只回传 hasKey，聊天/生图在 Node 侧直连供应商
+    stopSessionRpc: id => {
+      const sid = String(id || '')
+      if (!core.PI_SESSION_ID_RE.test(sid)) return false
+      const eng = getRpcEngine()
+      return !!(eng && eng.stopSession && eng.stopSession(sid))
+    },
+    cancelSubagent: (cwd, flags) => {
+      const safeCwd = resolveAllowedWorkspaceCwd(cwd)
+      if (!safeCwd) return Promise.reject(new Error('工作目录尚未在本机授权'))
+      const f = (flags && typeof flags === 'object') ? flags : {}
+      const sid = typeof f.sessionId === 'string' && core.PI_SESSION_ID_RE.test(f.sessionId) ? f.sessionId : ''
+      if (!sid) return Promise.reject(new Error('会话 ID 无效'))
+      const tool = (f.tool && typeof f.tool === 'object')
+        ? { ...f.tool, skillPaths: filterAllowedSkillPaths(f.tool.skillPaths, safeCwd) }
+        : undefined
+      const eng = getRpcEngine()
+      if (!eng || !eng.command) return Promise.reject(new Error('RPC 引擎未加载'))
+      // 子代理运行期间 RPC 不接受并发 prompt；用 abort 中止本轮（会同时结束子代理与本轮输出）
+      return eng.command(safeCwd, core.applyLeanSystemPrompt({ tool, sessionId: sid, systemPrompt: '', extensions: workbenchExtensions(tool) }),
+        { type: 'abort' })
+    },
+    hasPiSessionFile: id => {
+      const sid = String(id || '')
+      if (!core.PI_SESSION_ID_RE.test(sid)) return false
+      try { return !!core.hasPiSession(sid) } catch (_) { return false }
+    },
+    auditRollback: entry => {
+      const e = (entry && typeof entry === 'object') ? entry : {}
+      return auditRecord({
+        type: 'rollback',
+        sessionId: String(e.sessionId || '').slice(0, 80),
+        cwd: String(e.cwd || '').slice(0, 300),
+        scope: String(e.scope || '').slice(0, 20),
+        files: Array.isArray(e.files) ? e.files.slice(0, 50).map(x => String(x).slice(0, 200)) : [],
+        ok: !!e.ok,
+        action: String(e.action || '').slice(0, 40),
+      })
+    },
+    auditExtensionChange: entry => {
+      const e = (entry && typeof entry === 'object') ? entry : {}
+      return auditRecord({
+        type: 'extension',
+        action: e.action === 'enable' ? 'enable' : 'disable',
+        groupName: String(e.groupName || '').slice(0, 60),
+        cwd: String(e.cwd || '').slice(0, 300),
+      })
+    },
+    storageUsageAsync: () => {
+      const { localRoot } = getPluginRoots()
+      const root = localRoot || path.join(os.homedir(), '.pideck')
+      const MAX_FILES = 30000
+      let scanned = 0
+      async function sizeOf(target) {
+        let bytes = 0
+        let files = 0
+        async function walk(p) {
+          if (scanned >= MAX_FILES) return
+          let entries = []
+          try { entries = await fs.promises.readdir(p, { withFileTypes: true }) } catch (_) { return }
+          for (const ent of entries) {
+            if (scanned >= MAX_FILES) return
+            const full = path.join(p, ent.name)
+            if (ent.isSymbolicLink()) continue
+            if (ent.isDirectory()) { await walk(full); continue }
+            if (!ent.isFile()) continue
+            try {
+              const st = await fs.promises.stat(full)
+              bytes += st.size
+              files++
+              scanned++
+            } catch (_) {}
+          }
+        }
+        try {
+          const st = await fs.promises.stat(target)
+          if (st.isFile()) return { bytes: st.size, files: 1 }
+        } catch (_) {
+          return { bytes: 0, files: 0 }
+        }
+        await walk(target)
+        return { bytes, files }
+      }
+      const dirs = [
+        ['workbench', path.join(root, 'workbench')],
+        ['images', path.join(root, 'images')],
+        ['audit', path.join(root, 'audit')],
+        ['trash', path.join(root, 'trash')],
+      ]
+      const files = [
+        ['quick.json', path.join(root, 'quick.json')],
+        ['config.json', path.join(root, 'config.json')],
+        ['state.json', path.join(root, 'state.json')],
+      ]
+      return Promise.all([
+        ...dirs.map(async ([key, p]) => ({ key, ...(await sizeOf(p)) })),
+        ...files.map(async ([key, p]) => ({ key, ...(await sizeOf(p)) })),
+      ]).then(items => {
+        const total = items.reduce((s, x) => s + (x.bytes || 0), 0)
+        return { ok: true, root, total, items, truncated: scanned >= MAX_FILES }
+      }).catch(e => ({ ok: false, error: String((e && e.message) || e), total: 0, items: [] }))
+    },
+    quickState: () => {
+      const c = getQuickConfig()
+      return c ? c.getState() : { version: 1, activeId: '', providers: [], presets: [] }
+    },
+    quickSaveProvider: input => {
+      const c = getQuickConfig()
+      return c ? c.saveProvider(input) : { ok: false, error: '快速模式配置模块加载失败' }
+    },
+    quickRemoveProvider: id => {
+      const c = getQuickConfig()
+      return c ? c.removeProvider(id) : { ok: false, error: '快速模式配置模块加载失败' }
+    },
+    quickRemoveKey: id => {
+      const c = getQuickConfig()
+      return c ? c.removeKey(id) : { ok: false, error: '快速模式配置模块加载失败' }
+    },
+    quickSetActive: id => {
+      const c = getQuickConfig()
+      return c ? c.setActive(id) : { ok: false, error: '快速模式配置模块加载失败' }
+    },
+    quickListModels: id => {
+      const r = quickProviderOrError(id)
+      if (r.error) return Promise.resolve({ ok: false, error: r.error })
+      const api = getQuickApi()
+      return api ? api.listModels(r.provider) : Promise.resolve({ ok: false, error: '快速模式 API 模块加载失败' })
+    },
+    quickTest: id => {
+      const r = quickProviderOrError(id)
+      if (r.error) return Promise.resolve({ ok: false, error: r.error })
+      const api = getQuickApi()
+      return api ? api.test(r.provider) : Promise.resolve({ ok: false, error: '快速模式 API 模块加载失败' })
+    },
+    quickChat: (opts, handlers) => {
+      const o = (opts && typeof opts === 'object') ? opts : {}
+      const h = (handlers && typeof handlers === 'object') ? handlers : {}
+      const fail = msg => setTimeout(() => { try { h.onError && h.onError(msg) } catch (_) {} }, 0)
+      const r = quickProviderOrError(o.providerId)
+      if (r.error) { fail(r.error); return { cancel: () => {} } }
+      const messages = sanitizeQuickMessages(o.messages)
+      if (!messages || !messages.length) { fail('消息为空或超出限制'); return { cancel: () => {} } }
+      const api = getQuickApi()
+      if (!api) { fail('快速模式 API 模块加载失败'); return { cancel: () => {} } }
+      return api.chat(r.provider, {
+        model: o.model,
+        messages,
+        temperature: typeof o.temperature === 'number' ? o.temperature : undefined,
+        maxTokens: typeof o.maxTokens === 'number' ? o.maxTokens : undefined,
+      }, {
+        onText: d => { try { h.onText && h.onText(d) } catch (_) {} },
+        onThinking: d => { try { h.onThinking && h.onThinking(d) } catch (_) {} },
+        onUsage: u => { try { h.onUsage && h.onUsage(u) } catch (_) {} },
+        onDone: p => { try { h.onDone && h.onDone(p) } catch (_) {} },
+        onError: m => { try { h.onError && h.onError(m) } catch (_) {} },
+      })
+    },
+    quickImage: async opts => {
+      const o = (opts && typeof opts === 'object') ? opts : {}
+      const r = quickProviderOrError(o.providerId)
+      if (r.error) return { ok: false, error: r.error }
+      const api = getQuickApi()
+      if (!api) return { ok: false, error: '快速模式 API 模块加载失败' }
+      const control = {}
+      _quickImageControl = control
+      try {
+        const result = await api.generateImage(r.provider, {
+          model: o.model || r.provider.imageModel,
+          prompt: o.prompt,
+          n: o.n,
+          size: o.size,
+        }, control)
+        if (!result.ok) return result
+        const st = getStore()
+        const images = []
+        for (const img of result.images) {
+          try {
+            const savedPath = st.saveImage(img.dataUrl)
+            images.push({ path: savedPath, dataUrl: img.dataUrl, revisedPrompt: img.revisedPrompt || '' })
+          } catch (e) {
+            return { ok: false, error: String((e && e.message) || e) }
+          }
+        }
+        return { ok: true, images }
+      } finally {
+        if (_quickImageControl === control) _quickImageControl = null
+      }
+    },
+    quickCancelImage: () => {
+      const c = _quickImageControl
+      if (c && c.cancel) {
+        try { c.cancel() } catch (_) {}
+        return true
+      }
+      return false
+    },
+    quickReadImage: p => {
+      try {
+        const st = getStore()
+        const real = fs.realpathSync(String(p || ''))
+        const root = fs.realpathSync(st.imageDir)
+        if (!localStoreMod.isPathWithinRoot(real, root)) return ''
+        const stat = fs.statSync(real)
+        if (!stat.isFile() || stat.size > 20 * 1024 * 1024) return ''
+        const ext = path.extname(real).slice(1).toLowerCase()
+        if (!/^(png|jpe?g|webp|gif|bmp|svg|avif)$/.test(ext)) return ''
+        const mime = ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg' : ext === 'svg' ? 'image/svg+xml' : 'image/' + ext
+        return `data:${mime};base64,${fs.readFileSync(real).toString('base64')}`
+      } catch (_) { return '' }
+    },
+    quickSaveImageAs: (dataUrl, name) => {
+      const m = /^data:image\/([a-zA-Z0-9+.-]+);base64,(.*)$/s.exec(String(dataUrl || ''))
+      if (!m) return { ok: false, error: '图片格式无效' }
+      let ext = m[1].toLowerCase()
+      if (ext === 'jpeg') ext = 'jpg'
+      if (!/^(png|jpg|webp|gif|bmp|svg)$/.test(ext)) return { ok: false, error: '不支持的图片格式' }
+      let buf
+      try { buf = Buffer.from(m[2], 'base64') } catch (_) { return { ok: false, error: '图片解码失败' } }
+      if (!buf.length || buf.length > 20 * 1024 * 1024) return { ok: false, error: '图片为空或超过 20MB' }
+      let defaultDir = os.homedir()
+      try {
+        if (window.utools && typeof window.utools.getPath === 'function') defaultDir = window.utools.getPath('downloads') || defaultDir
+      } catch (_) {}
+      const safeName = String(name || `pideck-image.${ext}`).replace(/[\\/:*?"<>|]/g, '_')
+      try {
+        if (window.utools && window.utools.showSaveDialog) {
+          const target = window.utools.showSaveDialog({
+            title: '保存图片',
+            defaultPath: path.join(defaultDir, safeName),
+            filters: [{ name: '图片', extensions: [ext] }],
+          })
+          if (!target) return { ok: false, canceled: true }
+          fs.writeFileSync(target, buf)
+          return { ok: true, path: target }
+        }
+      } catch (e) {
+        return { ok: false, error: String((e && e.message) || e) }
+      }
+      return { ok: false, unsupported: true }
+    },
     // 本机缓存与本机状态（写入临时目录/本地数据目录，不进入同步数据库）
     readCache: key => (isRendererCacheKey(key) ? getStore().readCache(key) : null),
     readCacheMeta: key => (isRendererCacheKey(key) ? getStore().readCacheMeta(key) : null),
@@ -714,6 +1429,40 @@ function boot() {
       }
       return getStore().writeLocal(key, value)
     },
+    // 工作台本地会话（同步文件读写，不经 dbStorage/云同步）
+    wbList: () => { const s = getWbStore(); return s ? s.list() : [] },
+    wbGet: id => { const s = getWbStore(); return s ? s.get(id) : null },
+    wbSave: session => { const s = getWbStore(); return s ? s.save(session) : false },
+    wbRemove: id => { const s = getWbStore(); return s ? s.remove(id) : null },
+    wbClear: () => { const s = getWbStore(); return s ? s.clear() : [] },
+    // Git 快照 / 本轮 diff / 单文件与单轮回滚（仅 Git 仓库）
+    gitRepo: cwd => {
+      const safe = resolveAllowedWorkspaceCwd(cwd)
+      if (!safe) return false
+      const g = getGitTools()
+      return !!(g && g.isRepo(safe))
+    },
+    gitSummary: (cwd, snap) => {
+      const safe = resolveAllowedWorkspaceCwd(cwd)
+      if (!safe) return { ok: false, error: '工作目录尚未授权' }
+      const g = getGitTools()
+      if (!g) return { ok: false, error: 'git 模块加载失败' }
+      try { return g.summary(safe, sanitizeSnapshot(snap)) } catch (e) { return { ok: false, error: String((e && e.message) || e) } }
+    },
+    gitRollbackFile: (cwd, snap, rel) => {
+      const safe = resolveAllowedWorkspaceCwd(cwd)
+      if (!safe) return { ok: false, error: '工作目录尚未授权' }
+      const g = getGitTools()
+      if (!g) return { ok: false, error: 'git 模块加载失败' }
+      try { return g.rollbackFile(safe, sanitizeSnapshot(snap), rel, gitTrashDir()) } catch (e) { return { ok: false, error: String((e && e.message) || e) } }
+    },
+    gitRollbackRound: (cwd, snap, paths) => {
+      const safe = resolveAllowedWorkspaceCwd(cwd)
+      if (!safe) return { ok: false, error: '工作目录尚未授权' }
+      const g = getGitTools()
+      if (!g) return { ok: false, error: 'git 模块加载失败' }
+      try { return g.rollbackRound(safe, sanitizeSnapshot(snap), paths, gitTrashDir()) } catch (e) { return { ok: false, error: String((e && e.message) || e) } }
+    },
     // RPC 引擎与配置（setConfig 仅接受引擎偏好，路径只能经 pickExecutable/clearExecutable 变更）
     getConfig: () => sanitizePublicConfig(getStore().loadConfig()),
     getConfigAsync: () => getStore().loadConfigAsync().then(sanitizePublicConfig),
@@ -732,7 +1481,8 @@ function boot() {
       if (!eng) return Promise.resolve(false)
       const safeFlags = (flags && typeof flags === 'object' && flags.tool && typeof flags.tool === 'object')
         ? { ...flags, tool: { ...flags.tool, skillPaths: filterAllowedSkillPaths(flags.tool.skillPaths, safeCwd) } }
-        : (flags || {})
+        : { ...(flags || {}) }
+      safeFlags.extensions = workbenchExtensions(safeFlags.tool)
       return ensurePiConfiguredAsync()
         .then(() => core.resolvePiAsync())
         .then(() => eng.prewarm(safeCwd, core.applyLeanSystemPrompt(safeFlags)))
@@ -745,7 +1495,8 @@ function boot() {
       const eng = _rpcEngine || getRpcEngine()
       const safeFlags = (flags && typeof flags === 'object' && flags.tool && typeof flags.tool === 'object')
         ? { ...flags, tool: { ...flags.tool, skillPaths: filterAllowedSkillPaths(flags.tool.skillPaths, safeCwd) } }
-        : (flags || {})
+        : { ...(flags || {}) }
+      safeFlags.extensions = workbenchExtensions(safeFlags.tool)
       return (eng && eng.getCachedDefaults) ? eng.getCachedDefaults(safeCwd, core.applyLeanSystemPrompt(safeFlags)) : null
     },
     // 操作审计：本地 JSONL，脱敏、按天分片（写入仅限 runner 内部，不向渲染层开放）

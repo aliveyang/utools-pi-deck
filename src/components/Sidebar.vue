@@ -4,6 +4,7 @@ import { ref, toRef } from 'vue'
 import { relTime } from '../sessions.js'
 import { useSessionFilter } from '../composables/useSessionFilter.js'
 import Icon from './Icon.vue'
+import ModeSwitch from './ModeSwitch.vue'
 
 const props = defineProps({
   groups: { type: Array, default: () => [] },
@@ -11,8 +12,9 @@ const props = defineProps({
   sessions: { type: Array, default: () => [] },
   currentSessionId: { type: String, default: '' },
   confirmDeleteId: { type: String, default: '' },
+  mode: { type: String, default: 'quick' },
 })
-const emit = defineEmits(['newChat', 'selectGroup', 'loadSession', 'requestDeleteSession', 'exportCurrent', 'openSettings', 'switchLayout'])
+const emit = defineEmits(['newChat', 'selectGroup', 'loadSession', 'requestDeleteSession', 'exportCurrent', 'openSettings', 'switchLayout', 'switchMode'])
 
 const searchEl = ref(null)
 const { search, filteredSessions } = useSessionFilter(toRef(props, 'sessions'))
@@ -29,6 +31,7 @@ defineExpose({ focusSearch })
       <span class="side-logo"><Icon name="pi" :size="13" :stroke="1.9" /></span>
       <span class="side-brand">PiDeck</span>
     </div>
+    <ModeSwitch :mode="mode" compact @change="emit('switchMode', $event)" />
     <button class="new-chat-btn" @click="emit('newChat')"><Icon name="plus" :size="13" />新对话</button>
 
     <div class="side-section">

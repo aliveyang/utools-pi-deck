@@ -7,11 +7,73 @@ const IDX_KEY = 'pideck.sessions.idx'
 const ITEM_PREFIX = 'pideck.session.'
 const MAX_SESSION_BYTES = 850 * 1024   // 留足余量，避免触发 utools.db 单文档 1 MB 上限
 const TEXT_ENCODER = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null
+const WB_MIGRATED_KEY = 'pideck.wb.migrated.v1'
+
+function wbBridge() {
+  return (typeof window !== 'undefined' && window.piBridge && typeof window.piBridge.wbList === 'function')
+    ? window.piBridge
+    : null
+}
+
+// v1.0.3 的工作台会话仍在同步库：一次性搬到本机插件数据目录，成功后才移除同步副本
+function ensureWorkbenchMigrated() {
+  const bridge = wbBridge()
+  if (!bridge || typeof bridge.wbSave !== 'function') return
+  try { if (localStorage.getItem(WB_MIGRATED_KEY) === '1') return } catch (_) {}
+  const idx = readIndex()
+  const keep = []
+  let pending = false
+  for (const e of idx) {
+    if (e.mode === 'quick') { keep.push(e); continue }
+    const legacy = read(itemKey(e.id), null)
+    if (!legacy) continue
+    const session = { ...legacy, mode: 'workbench' }
+    if (bridge.wbSave(session)) remove(itemKey(e.id))
+    else { keep.push(e); pending = true }
+  }
+  writeIndex(keep)
+  // 有未搬迁成功的会话时不要打标记，下次进入继续重试，避免旧会话永久失联
+  if (!pending) {
+    try { localStorage.setItem(WB_MIGRATED_KEY, '1') } catch (_) {}
+  }
+}
 
 function jsonByteLength(obj) {
   const s = JSON.stringify(obj)
   if (TEXT_ENCODER) return TEXT_ENCODER.encode(s).length
   return s.length * 2
+}
+
+// 工作台会话以本机文件为事实源：写成功后清掉早期回退到同步库的副本与索引项，
+// 否则列表会同时命中 wbList 与索引，删除后也可能“复活”
+function dropSyncCopy(id) {
+  const hasItem = !!read(itemKey(id), null)
+  const idx = readIndex()
+  const hasIdx = idx.some(e => e.id === id)
+  if (!hasItem && !hasIdx) return
+  if (hasItem) remove(itemKey(id))
+  if (hasIdx) writeIndex(idx.filter(e => e.id !== id))
+}
+
+// 生成图片已落盘（images[].path），Base64 只用于当前渲染，保存时剥离：
+// 同步库禁止写入大段 Base64，重新打开时按 path 从本机读回
+function stripImageDataUrls(session) {
+  if (!session || !Array.isArray(session.messages)) return session
+  let changed = false
+  const messages = session.messages.map(m => {
+    if (!m || !Array.isArray(m.images) || !m.images.some(img => img && img.dataUrl)) return m
+    changed = true
+    return {
+      ...m,
+      images: m.images.map(img => {
+        if (!img || !img.dataUrl) return img
+        const copy = { ...img }
+        delete copy.dataUrl
+        return copy
+      }),
+    }
+  })
+  return changed ? { ...session, messages } : session
 }
 
 // 超过体积预算时逐级裁剪旧工具结果/思考文本/最早消息，防止单文档超过 1 MB 写入失败
@@ -99,6 +161,8 @@ function itemKey(id) { return ITEM_PREFIX + id }
 function stripMessages(s) {
   return {
     id: s.id, groupId: s.groupId, config: s.config || {}, title: s.title || '新对话',
+    mode: s.mode === 'quick' ? 'quick' : 'workbench',
+    kind: s.kind || '',
     piSessionId: s.piSessionId || '', usage: s.usage || null,
     createdAt: s.createdAt || 0, updatedAt: s.updatedAt || 0,
   }
@@ -154,75 +218,164 @@ function upsertIndex(entry) {
   writeIndex(idx)
 }
 
-export function listSessions(groupId) {
-  const list = readIndex().map(e => ({ ...e }))
-  const filtered = groupId ? list.filter(s => s.groupId === groupId) : list
-  return filtered.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+export function listSessions(arg) {
+  const opts = typeof arg === 'string' ? { groupId: arg } : (arg || {})
+  const bridge = wbBridge()
+  const out = []
+  if (bridge) {
+    ensureWorkbenchMigrated()
+    const idx = readIndex().map(e => ({ ...e, mode: e.mode === 'quick' ? 'quick' : 'workbench' }))
+    // 迁移失败的工作台会话仍留在同步库，一并列出，避免旧记录直接消失
+    if (!opts.mode || opts.mode === 'workbench') out.push(...bridge.wbList(), ...idx.filter(e => e.mode === 'workbench'))
+    if (!opts.mode || opts.mode === 'quick') out.push(...idx.filter(e => e.mode === 'quick'))
+  } else {
+    out.push(...readIndex().map(e => ({ ...e, mode: e.mode === 'quick' ? 'quick' : 'workbench' })))
+  }
+  let list = out
+  if (opts.mode) list = list.filter(s => (s.mode || 'workbench') === opts.mode)
+  if (opts.groupId) list = list.filter(s => s.groupId === opts.groupId)
+  return list.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
 }
 
 export function getSession(id) {
+  const bridge = wbBridge()
+  if (bridge) {
+    ensureWorkbenchMigrated()
+    const wb = bridge.wbGet(id)
+    if (wb) return wb
+  }
   const s = read(itemKey(id), null)
   return (s && s.id) ? s : null
 }
 
-export function createSession(groupId, config) {
+export function createSession(groupId, config, opts) {
+  const options = opts || {}
+  const mode = options.mode === 'quick' ? 'quick' : 'workbench'
   const id = 's-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6)
   const session = {
     id,
     groupId,
+    mode,
+    kind: options.kind || '',
     config: config ? { ...config } : {},
     title: '新对话',
-    piSessionId: 'pideck-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
+    // 快速会话永不分配 Pi 会话 ID，避免污染工作台上下文
+    piSessionId: mode === 'quick' ? '' : 'pideck-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
     messages: [],
     usage: null,
     createdAt: Date.now(),
     updatedAt: Date.now(),
   }
-  write(itemKey(id), fitSessionBudget(session))
-  upsertIndex(stripMessages(session))
+  const bridge = wbBridge()
+  if (mode === 'workbench' && bridge) {
+    if (!bridge.wbSave(session)) {
+      // 本地文件写失败时回退同步库，至少保证会话不丢
+      write(itemKey(id), fitSessionBudget(session))
+      upsertIndex(stripMessages(session))
+    } else {
+      dropSyncCopy(id)
+    }
+  } else {
+    write(itemKey(id), fitSessionBudget(session))
+    upsertIndex(stripMessages(session))
+  }
   return session
 }
 
 export function updateSession(id, patch) {
   const cur = getSession(id)
   if (!cur) return null
-  const next = fitSessionBudget({ ...cur, ...patch, updatedAt: Date.now() })
-  write(itemKey(id), next)
-  upsertIndex({
-    id,
-    updatedAt: next.updatedAt,
-    title: next.title,
-    usage: next.usage,
-    config: next.config,
-    piSessionId: next.piSessionId,
-  })
+  const merged = { ...cur, ...patch, updatedAt: Date.now() }
+  const mode = merged.mode === 'quick' ? 'quick' : 'workbench'
+  const next = mode === 'quick' ? fitSessionBudget(stripImageDataUrls(merged)) : merged
+  const bridge = wbBridge()
+  if (mode === 'workbench' && bridge) {
+    if (!bridge.wbSave(next)) {
+      write(itemKey(id), fitSessionBudget(next))
+      upsertIndex(stripMessages(next))
+    } else {
+      dropSyncCopy(id)
+    }
+  } else {
+    write(itemKey(id), next)
+    upsertIndex({
+      id,
+      updatedAt: next.updatedAt,
+      title: next.title,
+      usage: next.usage,
+      config: next.config,
+      mode,
+      kind: next.kind || '',
+      piSessionId: next.piSessionId,
+    })
+  }
   return next
 }
 
 export function deleteSession(id) {
   const cur = getSession(id)
-  remove(itemKey(id))
-  writeIndex(readIndex().filter(e => e.id !== id))
+  const mode = cur && cur.mode === 'quick' ? 'quick' : 'workbench'
+  const bridge = wbBridge()
+  if (mode === 'workbench' && bridge) {
+    bridge.wbRemove(id)
+    dropSyncCopy(id)
+  } else {
+    remove(itemKey(id))
+    writeIndex(readIndex().filter(e => e.id !== id))
+  }
   return cur
 }
 
 export function collectSessionImagePaths(session) {
   if (!session || !Array.isArray(session.messages)) return []
   const paths = []
+  const seen = new Set()
+  const add = p => {
+    if (typeof p !== 'string' || !p.trim() || seen.has(p)) return
+    seen.add(p)
+    paths.push(p)
+  }
   for (const m of session.messages) {
-    if (!m || !Array.isArray(m.imagePaths)) continue
-    for (const p of m.imagePaths) {
-      if (typeof p === 'string' && p.trim()) paths.push(p)
-    }
+    if (!m) continue
+    if (Array.isArray(m.imagePaths)) for (const p of m.imagePaths) add(p)
+    // 生图结果存在 images[].path，不能只清理用户粘贴的 imagePaths
+    if (Array.isArray(m.images)) for (const img of m.images) add(img && img.path)
   }
   return paths
 }
 
 export function clearAllSessions() {
+  ensureWorkbenchMigrated()
   const idx = readIndex()
   for (const e of idx) remove(itemKey(e.id))
   writeIndex([])
-  return idx
+  const bridge = wbBridge()
+  const wbIdx = bridge ? bridge.wbClear() : []
+  return [...wbIdx, ...idx]
+}
+
+// 按模式清空（快速历史与工作台转录分别提供清除入口）
+export function clearSessionsByMode(mode) {
+  const target = mode === 'quick' ? 'quick' : 'workbench'
+  ensureWorkbenchMigrated()
+  const bridge = wbBridge()
+  const idx = readIndex()
+  const kept = []
+  const removed = []
+  for (const e of idx) {
+    const m = e.mode === 'quick' ? 'quick' : 'workbench'
+    if (m === target) {
+      remove(itemKey(e.id))
+      removed.push(e)
+    } else {
+      kept.push(e)
+    }
+  }
+  writeIndex(kept)
+  if (target === 'workbench' && bridge) {
+    return [...bridge.wbClear(), ...removed]
+  }
+  return removed
 }
 
 export function titleFromText(text) {
@@ -244,6 +397,7 @@ export function relTime(ts) {
 
 export function exportMarkdown(session) {
   if (!session) return ''
+  const aiLabel = session.mode === 'quick' ? '助手' : 'Pi'
   const lines = [`# ${session.title}`, '']
   for (const m of (session.messages || [])) {
     if (m.role === 'user') {
@@ -252,8 +406,9 @@ export function exportMarkdown(session) {
       else if (m.images && m.images.length) lines.push(`> ${m.images.length} 张图片`, '')
       if (m.fileNames && m.fileNames.length) lines.push(`> 附件：${m.fileNames.join('、')}`, '')
     } else {
-      lines.push('## Pi', '')
+      lines.push(`## ${aiLabel}`, '')
       if (m.text) lines.push(m.text, '')
+      if (m.images && m.images.length) lines.push(`> ${m.images.length} 张生成图片`, '')
       if (m.error) lines.push(`> 错误：${m.error}`, '')
     }
   }

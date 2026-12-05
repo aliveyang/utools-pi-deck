@@ -1,19 +1,22 @@
 <script setup>
 // 控制台布局：顶栏分组切换 + 快捷操作
 import Icon from './Icon.vue'
+import ModeSwitch from './ModeSwitch.vue'
 
 defineProps({
   groups: { type: Array, default: () => [] },
   activeId: { type: String, default: '' },
   historyKey: { type: String, default: 'Ctrl K' },
+  mode: { type: String, default: 'quick' },
 })
-const emit = defineEmits(['selectGroup', 'newChat', 'openHistory', 'exportCurrent', 'switchLayout', 'openSettings'])
+const emit = defineEmits(['selectGroup', 'newChat', 'openHistory', 'exportCurrent', 'switchLayout', 'openSettings', 'switchMode'])
 </script>
 
 <template>
   <header class="rail">
     <span class="brand-mark"><Icon name="pi" :size="11" :stroke="2" /></span>
     <span class="brand-name">PiDeck</span>
+    <ModeSwitch :mode="mode" compact @change="emit('switchMode', $event)" />
     <nav class="rail-tabs" role="tablist">
       <button
         v-for="g in groups" :key="g.id" class="tab" role="tab"

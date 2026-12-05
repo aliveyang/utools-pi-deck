@@ -97,6 +97,19 @@ function describe(rec) {
     return bits.join('')
   }
   if (rec.type === 'perm') return `权限变更：${rec.perm || '未记录'}`
+  if (rec.type === 'approval') {
+    const bits = [`审批：${rec.tool || '工具'} → ${rec.decision || '未记录'}`]
+    if (rec.title) bits.push(oneLine(rec.title).slice(0, 120))
+    return bits.join(' ')
+  }
+  if (rec.type === 'rollback') {
+    const files = Array.isArray(rec.files) ? rec.files.slice(0, 6).join('、') : ''
+    const more = Array.isArray(rec.files) && rec.files.length > 6 ? ` 等 ${rec.files.length} 个` : ''
+    return `回滚${rec.scope === 'round' ? '本轮' : '文件'}：${rec.ok ? '成功' : '失败'} ${files}${more}`
+  }
+  if (rec.type === 'extension') {
+    return `内置扩展：${rec.action === 'enable' ? '启用' : '停用'}${rec.groupName ? ' · ' + rec.groupName : ''}`
+  }
   if (rec.type === 'data') return rec.action === 'clear-sessions' ? '清空所有对话' : `数据操作：${rec.action || ''}`
   if (rec.type === 'config') return `模型配置：${rec.provider || ''}`
   return rec.type || '记录'

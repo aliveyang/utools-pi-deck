@@ -46,7 +46,7 @@ describe('buildPermArgs 权限档位 → pi argv', () => {
       list: ['read', 'grep', 'find', 'ls', 'edit', 'write', 'bash', 'powershell'],
       mcp: 'all', ext: true, skills: 'all', context: true, templates: true,
     }))).toEqual([
-      '--tools', 'read,grep,find,ls,edit,write,bash,powershell', '--no-approve',
+      '--tools', 'read,grep,find,ls,edit,write,bash,powershell,plan,todo,subagent', '--no-approve',
     ])
   })
 
@@ -183,6 +183,26 @@ describe('buildArgs spawn 参数', () => {
     expect(args).not.toContain('--no-session')
   })
 
+  it('UUID 会话 id 同样可用 --session-id 续接', () => {
+    const uuid = '01a24609-a295-72fd-96ff-f52f1995d39d'
+    const args = core.buildArgs({ prompt: 'x', sessionId: uuid })
+    expect(args[args.indexOf('--session-id') + 1]).toBe(uuid)
+    expect(args).not.toContain('--no-session')
+  })
+
+  it('listSkills 支持追加自定义技能目录', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pideck-skill-extra-'))
+    try {
+      writeFileSync(join(dir, 'SKILL.md'), '---\nname: extra-skill\ndescription: extra\n---\n')
+      const list = core.listSkills(null, [dir])
+      expect(list.some(s => s.name === 'extra-skill')).toBe(true)
+      const asyncList = await core.listSkillsAsync(null, [dir])
+      expect(asyncList.some(s => s.name === 'extra-skill')).toBe(true)
+    } finally {
+      try { rmSync(dir, { recursive: true, force: true }) } catch (_) {}
+    }
+  })
+
   it('选项值以 - 开头时被丢弃（防参数注入）', () => {
     const args = core.buildArgs({ prompt: 'x', model: '--danger', sessionId: '-evil' })
     expect(args).not.toContain('--danger')
@@ -242,11 +262,11 @@ describe('mapPiEvent 事件映射', () => {
 
     core.mapPiEvent({ type: 'tool_execution_start', toolName: 'read', args: { p: 1 }, toolCallId: 't1' },
       { onTool: (...a) => calls.tool.push(a) })
-    core.mapPiEvent({ type: 'tool_execution_end', toolName: 'read', result: 'ok', toolCallId: 't1' },
+    core.mapPiEvent({ type: 'tool_execution_end', toolName: 'read', result: 'ok', toolCallId: 't1', isError: true, durationMs: 12 },
       { onTool: (...a) => calls.tool.push(a) })
     expect(calls.tool).toEqual([
       ['start', 'read', { p: 1 }, 't1'],
-      ['end', 'read', 'ok', 't1'],
+      ['end', 'read', 'ok', 't1', { isError: true, durationMs: 12 }],
     ])
   })
 

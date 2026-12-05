@@ -132,31 +132,41 @@ describe('rpc-engine ensure 与 prompt 契约', () => {
     expect(() => eng.prompt(fixtureDir, { prompt: 'hi2' }, {})).toThrow('忙碌中')
   })
 
-  it('会话切换触发 new_session；切回默认模型/思考时恢复默认值', async () => {
-    const child = makeMockChild({ stateData: { model: { id: 'm-default' }, thinkingLevel: 'medium' } })
-    const eng = createRpcEngine({ core, spawn: () => child })
-    await eng.ensure(fixtureDir, {})
+  it('会话切换按进程隔离：同会话复用不重发 new_session，模型/思考按命令切换', async () => {
+    const children = []
+    const eng = createRpcEngine({
+      core,
+      spawn: () => {
+        const c = makeMockChild({ stateData: { model: { id: 'm-default' }, thinkingLevel: 'medium' } })
+        children.push(c)
+        return c
+      },
+    })
+    await eng.ensure(fixtureDir, { sessionId: 'pideck-s001' })
+    await eng.ensure(fixtureDir, { sessionId: 'pideck-s002' })
+    expect(children).toHaveLength(2)
 
-    const runOne = opts => new Promise((resolve, reject) => {
+    const runOne = (child, opts) => new Promise((resolve, reject) => {
       eng.prompt(fixtureDir, opts, {
         onDone: resolve,
         onError: msg => reject(new Error(msg)),
       })
     })
 
-    await runOne({ prompt: '1', sessionId: 'pideck-s1', model: 'm-custom', thinking: 'off' })
-    await runOne({ prompt: '2', sessionId: 'pideck-s2', model: '', thinking: '' })
+    await runOne(children[0], { prompt: '1', sessionId: 'pideck-s001', model: 'm-custom', thinking: 'off' })
+    await runOne(children[1], { prompt: '2', sessionId: 'pideck-s002', model: '', thinking: '' })
 
-    const types = child.sent.map(c => c.type)
-    expect(types.filter(t => t === 'new_session').length).toBe(2)
-    expect(child.sent.filter(c => c.type === 'set_model').map(c => c.model)).toEqual(['m-custom', 'm-default'])
-    expect(child.sent.filter(c => c.type === 'set_thinking_level').map(c => c.level)).toEqual(['off', 'medium'])
+    expect(children[0].sent.filter(c => c.type === 'new_session')).toHaveLength(0)
+    expect(children[1].sent.filter(c => c.type === 'new_session')).toHaveLength(0)
+    expect(children[0].sent.filter(c => c.type === 'set_model').map(c => c.model)).toEqual(['m-custom'])
+    expect(children[0].sent.filter(c => c.type === 'set_thinking_level').map(c => c.level)).toEqual(['off'])
+    expect(children[1].sent.filter(c => c.type === 'set_model')).toHaveLength(0)
   })
 
   it('15 轮对话不泄漏 exit 监听器；中途退出仅触发一次 onError', async () => {
     const child = makeMockChild()
     const eng = createRpcEngine({ core, spawn: () => child })
-    await eng.ensure(fixtureDir, {})
+    await eng.ensure(fixtureDir, { sessionId: 'pideck-same' })
 
     const baseListeners = child.listenerCount('exit')
     for (let i = 0; i < 15; i++) {
@@ -169,9 +179,9 @@ describe('rpc-engine ensure 与 prompt 契约', () => {
     // 模拟发送阶段进程突然退出
     const busyChild = makeMockChild({ keepPromptOpen: true })
     const eng2 = createRpcEngine({ core, spawn: () => busyChild })
-    await eng2.ensure(fixtureDir, {})
+    await eng2.ensure(fixtureDir, { sessionId: 'pideck-s001' })
     let errors = 0
-    eng2.prompt(fixtureDir, { prompt: 'x', sessionId: 'pideck-s1' }, {
+    eng2.prompt(fixtureDir, { prompt: 'x', sessionId: 'pideck-s001' }, {
       onError: () => { errors++ },
     })
     busyChild.emit('exit', 1)
@@ -182,19 +192,35 @@ describe('rpc-engine ensure 与 prompt 契约', () => {
   it('hasSession 只在该进程持有同一会话时为真，getCachedDefaults 返回默认模型与思考强度', async () => {
     const child = makeMockChild({ stateData: { model: { id: 'm-def', name: 'M Def' }, thinkingLevel: 'low' } })
     const eng = createRpcEngine({ core, spawn: () => child })
-    expect(eng.getCachedDefaults(fixtureDir, {})).toBeNull()
-    await eng.ensure(fixtureDir, {})
-    expect(eng.getCachedDefaults(fixtureDir, {})).toEqual({
+    expect(eng.getCachedDefaults(fixtureDir, { sessionId: 'pideck-s001' })).toBeNull()
+    await eng.ensure(fixtureDir, { sessionId: 'pideck-s001' })
+    expect(eng.getCachedDefaults(fixtureDir, { sessionId: 'pideck-s001' })).toEqual({
       modelId: 'm-def',
       modelName: 'M Def',
       thinkingLevel: 'low',
     })
-    expect(eng.hasSession(fixtureDir, {}, 'pideck-s1')).toBe(false)
-    await new Promise(resolve => {
-      eng.prompt(fixtureDir, { prompt: 'a', sessionId: 'pideck-s1' }, { onDone: resolve })
+    expect(eng.hasSession(fixtureDir, { sessionId: 'pideck-s001' }, 'pideck-s001')).toBe(true)
+    expect(eng.hasSession(fixtureDir, { sessionId: 'pideck-s001' }, 'pideck-s002')).toBe(false)
+  })
+
+  it('stopSession 只停止目标会话的常驻进程', async () => {
+    const children = []
+    const eng = createRpcEngine({
+      core,
+      spawn: () => {
+        const c = makeMockChild()
+        children.push(c)
+        return c
+      },
     })
-    expect(eng.hasSession(fixtureDir, {}, 'pideck-s1')).toBe(true)
-    expect(eng.hasSession(fixtureDir, {}, 'pideck-s2')).toBe(false)
+    await eng.ensure(fixtureDir, { sessionId: 'pideck-s001' })
+    await eng.ensure(fixtureDir, { sessionId: 'pideck-s002' })
+    expect(eng._processes.size).toBe(2)
+    expect(eng.stopSession('pideck-s001')).toBe(true)
+    expect(eng._processes.size).toBe(1)
+    expect(children[0].stdinEnded).toBe(true)
+    expect(children[1].stdinEnded).toBe(false)
+    expect(eng.stopSession('pideck-missing')).toBe(false)
   })
 
   it('忙碌进程不会被 cleanupIdle 或 evictOverflow 误杀', async () => {

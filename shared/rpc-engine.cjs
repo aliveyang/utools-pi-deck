@@ -6,6 +6,8 @@ const { estimateBase64Bytes } = require('./local-store.cjs')
 
 const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'svg', 'avif'])
 const DEFAULT_MAX_IMAGE_BYTES = 20 * 1024 * 1024
+// 只登记渲染层真正提供界面的方法；input/editor 交给扩展自身超时处理
+const UI_DIALOG_METHODS = new Set(['select', 'confirm'])
 
 function mimeTypeForExt(ext) {
   const e = String(ext || '').toLowerCase()
@@ -29,11 +31,12 @@ function createRpcEngine(deps = {}) {
   const spawn = deps.spawn || childProcess.spawn
   const core = deps.core || defaultCore
   const IDLE_TTL = deps.idleTtl ?? (5 * 60 * 1000)
-  const MAX_PROCS = deps.maxProcs ?? 3
+  const MAX_PROCS = deps.maxProcs ?? 5
   const CLEANUP_INTERVAL = deps.cleanupInterval ?? (60 * 1000)
   const MAX_IMAGE_BYTES = deps.maxImageBytes ?? DEFAULT_MAX_IMAGE_BYTES
 
   const processes = new Map() // key -> entry
+  const pendingUi = new Map() // extension_ui_request id -> entry
   let seq = 0
 
   function scheduleForceKill(child) {
@@ -82,7 +85,8 @@ function createRpcEngine(deps = {}) {
 
   function keyOf(cwd, flags) {
     const f = flags || {}
-    return [core.effectiveCwd(cwd), core.buildPermArgs(f.tool, f).join('\0'), f.systemPrompt || ''].join('\x1f')
+    // 工作台按会话隔离进程：同一目录下两个会话可并行，互不串上下文
+    return [core.effectiveCwd(cwd), core.buildPermArgs(f.tool, f).join('\0'), f.systemPrompt || '', f.sessionId || ''].join('\x1f')
   }
 
   function send(e, cmdObj) {
@@ -111,17 +115,34 @@ function createRpcEngine(deps = {}) {
     const existing = getEntry(key)
     if (existing) return existing.readyPromise
     const { node, cli } = core.resolvePi()
-    const args = [cli, '--mode', 'rpc', '--no-session']
+    const args = [cli, '--mode', 'rpc']
+    const sid = (f.sessionId && core.PI_SESSION_ID_RE && core.PI_SESSION_ID_RE.test(String(f.sessionId)))
+      ? String(f.sessionId) : ''
+    if (sid) args.push('--session-id', sid)
+    else args.push('--no-session')
     args.push(...core.buildPermArgs(f.tool, f))
+    if (Array.isArray(f.extensions)) {
+      for (const ext of f.extensions) {
+        const p = typeof ext === 'string' ? ext.trim() : ''
+        if (!p || p.startsWith('-') || /[\r\n\0]/.test(p)) continue
+        args.push('--extension', p)
+      }
+    }
     const sp = core.safeSystemPrompt ? core.safeSystemPrompt(f.systemPrompt) : f.systemPrompt
     if (sp) args.push('--system-prompt', sp)
+    // 分组/会话模型：启动即带上，避免依赖 set_model（pi 的 set_model 需要 provider+modelId）
+    const wantModel = typeof f.model === 'string' ? f.model.trim() : ''
+    if (wantModel && !wantModel.startsWith('-') && !/[\r\n\0]/.test(wantModel)) args.push('--model', wantModel)
     const child = spawn(node, args, {
       cwd: core.effectiveCwd(cwd), windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     })
+    // 进程退出后写入会异步触发 EPIPE error 事件，不监听会抛到 preload 进程
+    if (child.stdin && typeof child.stdin.on === 'function') child.stdin.on('error', () => {})
     const e = {
       child, key, alive: true, ready: false, lastUsed: Date.now(),
-      sessionId: '',
+      sessionId: sid,
+      sessionFile: '',
       defaultModel: '', defaultModelName: '', defaultThinking: '',
       curModel: '', curThinking: '',
       lineBuf: core.makeLineBuffer(),
@@ -138,6 +159,10 @@ function createRpcEngine(deps = {}) {
         rec.success === false ? reject(new Error(rec.error || 'RPC 命令失败')) : resolve(rec.data)
         return
       }
+      // 扩展 UI 对话框：登记归属进程，由渲染层应答后回写 extension_ui_response
+      if (rec.type === 'extension_ui_request' && rec.id && UI_DIALOG_METHODS.has(rec.method)) {
+        pendingUi.set(rec.id, e)
+      }
       for (const l of e.listeners) { try { l(rec) } catch (_) {} }
     }
     child.stdout.on('data', chunk => {
@@ -151,6 +176,7 @@ function createRpcEngine(deps = {}) {
       // 挂起中的 RPC 命令立即拒绝，不等 60s 超时；监听器一并清理
       for (const p of e.pending.values()) { try { p.reject(new Error('RPC 进程已退出')) } catch (_) {} }
       e.pending.clear()
+      for (const [id, owner] of pendingUi) { if (owner === e) pendingUi.delete(id) }
       e.listeners.clear()
     }
     child.on('error', die)
@@ -164,6 +190,7 @@ function createRpcEngine(deps = {}) {
       e.defaultThinking = state.thinkingLevel || ''
       e.curModel = e.defaultModel
       e.curThinking = e.defaultThinking
+      e.sessionFile = state.sessionFile || ''
       e.ready = true
       return e
     })
@@ -214,7 +241,12 @@ function createRpcEngine(deps = {}) {
       }
       const wantModel = o.model || entry.defaultModel
       if (wantModel && wantModel !== entry.curModel) {
-        await send(entry, { type: 'set_model', model: wantModel })
+        // pi 的 set_model 按 provider + modelId 查找；形如 provider/model 时拆开传
+        const slash = String(wantModel).indexOf('/')
+        const cmd = slash > 0
+          ? { type: 'set_model', provider: String(wantModel).slice(0, slash), modelId: String(wantModel).slice(slash + 1) }
+          : { type: 'set_model', model: wantModel }
+        await send(entry, cmd)
           .then(() => { entry.curModel = wantModel })
           .catch(() => {})
       }
@@ -310,12 +342,55 @@ function createRpcEngine(deps = {}) {
     return !!(e && e.alive && e.ready && e.sessionId === sessionId)
   }
 
+  // 应答扩展 UI 对话框（审批门等）：select/input/editor 回 value，confirm 回 confirmed
+  function respondUi(id, payload) {
+    const key = String(id || '')
+    const entry = pendingUi.get(key)
+    if (!entry || !entry.alive) { pendingUi.delete(key); return false }
+    pendingUi.delete(key)
+    const p = payload || {}
+    const cmd = { type: 'extension_ui_response', id: key }
+    if (p.cancelled === true) cmd.cancelled = true
+    else if (typeof p.confirmed === 'boolean') cmd.confirmed = p.confirmed
+    else cmd.value = p.value
+    try {
+      entry.child.stdin.write(JSON.stringify(cmd) + '\n')
+      return true
+    } catch (_) {
+      return false
+    }
+  }
+
+  // 通用 RPC 命令：仅对已就绪的常驻进程生效（不阻塞正在运行的 prompt）
+  function command(cwd, flags, cmdObj) {
+    const e = getEntry(keyOf(cwd, flags))
+    if (!e || !e.alive || !e.ready) return Promise.reject(new Error('RPC 未预热'))
+    return send(e, cmdObj)
+  }
+
   function stop() {
     for (const [, e] of processes) {
       try { e.child.stdin.end() } catch (_) {}
       scheduleForceKill(e.child)
     }
     processes.clear()
+    pendingUi.clear()
+  }
+
+  // 按会话停止常驻进程（会话级参数变更后需要重建）
+  function stopSession(sessionId) {
+    const sid = String(sessionId || '')
+    if (!sid) return false
+    let removed = 0
+    for (const [key, e] of processes) {
+      if ((e.sessionId || '') !== sid) continue
+      try { e.child.stdin.end() } catch (_) {}
+      scheduleForceKill(e.child)
+      processes.delete(key)
+      for (const [id, owner] of pendingUi) { if (owner === e) pendingUi.delete(id) }
+      removed++
+    }
+    return removed > 0
   }
 
   function cleanupIdle() {
@@ -333,7 +408,11 @@ function createRpcEngine(deps = {}) {
   const cleanupTimer = setInterval(cleanupIdle, CLEANUP_INTERVAL)
   if (cleanupTimer.unref) cleanupTimer.unref()
 
-  return { prewarm, isReady, getCachedDefaults, hasSession, prompt, stop, ensure, keyOf, cleanupIdle, isBusy, _processes: processes }
+  return {
+    prewarm, isReady, getCachedDefaults, hasSession, prompt, stop, ensure, keyOf, cleanupIdle, isBusy,
+    stopSession,
+    respondUi, command, _processes: processes,
+  }
 }
 
 const defaultEngine = createRpcEngine()

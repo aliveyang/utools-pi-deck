@@ -79,6 +79,21 @@ function listModelsAsync(opts) {
 window.piBridge = {
   run,
   cancel: () => { if (activeCtrl) activeCtrl.abort() },
+  cancelRun: () => false,
+  stopAllRuns: () => false,
+  stopSessionRpc: () => false,
+  cancelSubagent: () => Promise.reject(new Error('dev 预览不支持取消子代理')),
+  hasPiSessionFile: () => false,
+  auditRollback: () => false,
+  auditExtensionChange: () => false,
+  storageUsageAsync: async () => ({ ok: false, total: 0, items: [] }),
+  getQueueState: () => ({ active: 0, max: 2, queue: [] }),
+  respondExtensionUi: () => false,
+  workbenchCommand: () => Promise.reject(new Error('dev 预览不支持 RPC 命令')),
+  mcpListAsync: () => Promise.resolve({ ok: false, error: 'dev 预览不支持 MCP 管理', servers: [] }),
+  mcpSaveAsync: () => Promise.resolve({ ok: false, error: 'dev 预览不支持 MCP 管理' }),
+  mcpRemoveAsync: () => Promise.resolve({ ok: false, error: 'dev 预览不支持 MCP 管理' }),
+  mcpTestAsync: () => Promise.resolve({ ok: false, error: 'dev 预览不支持 MCP 管理' }),
   saveImage,
   deleteImages: () => 0,
   clearImages: () => 0,
@@ -91,6 +106,10 @@ window.piBridge = {
     try { return await fetch(BASE + '/skills?cwd=' + encodeURIComponent(cwd || '')).then(r => r.json()) }
     catch (_) { return [] }
   },
+  listTemplatesAsync: async () => [],
+  skillStateAsync: async () => ({ ok: false, error: 'dev 预览不支持技能目录管理', approved: [], roots: [], skills: [] }),
+  pickSkillDir: () => ({ ok: false, error: 'dev 预览不支持技能目录管理' }),
+  removeSkillDir: () => ({ ok: false, error: 'dev 预览不支持技能目录管理' }),
   listModelsAsync,
   listFilesAsync: async (cwd, query) => {
     try { return await fetch(BASE + '/files?cwd=' + encodeURIComponent(cwd || '') + '&q=' + encodeURIComponent(query || '')).then(r => r.json()) }
@@ -185,4 +204,79 @@ window.piBridge = {
   configAuthCheck: () => Promise.resolve({ status: 'unavailable' }),
   configLoginCommand: provider => 'pi auth login ' + provider,
   openTerminalForProvider: () => false,
+  // 快速模式：dev 预览使用本地 mock，不请求真实供应商
+  quickState: () => ({
+    version: 1,
+    activeId: 'dev',
+    providers: [{
+      id: 'dev', name: 'Dev Mock', baseUrl: 'https://example.invalid/v1', model: 'mock-model', imageModel: '',
+      vision: true, preset: false, optionalKey: true, hasKey: false, keyKind: 'none', configured: true, site: '', note: 'dev 预览 mock',
+    }],
+    presets: [],
+  }),
+  quickSaveProvider: () => ({ ok: false, error: 'dev 预览不支持修改快速模式配置' }),
+  quickRemoveProvider: () => ({ ok: false, error: 'dev 预览不支持修改快速模式配置' }),
+  quickRemoveKey: () => ({ ok: false, error: 'dev 预览不支持修改快速模式配置' }),
+  quickSetActive: () => ({ ok: false, error: 'dev 预览不支持修改快速模式配置' }),
+  quickListModels: () => Promise.resolve({ ok: true, models: ['mock-model'] }),
+  quickTest: () => Promise.resolve({ ok: true, kind: 'models', models: ['mock-model'] }),
+  quickChat: (opts, handlers) => {
+    const h = handlers || {}
+    const text = '（dev 预览 mock 回答）'
+    let i = 0
+    const timer = setInterval(() => {
+      if (i < text.length) { h.onText && h.onText(text[i++]); return }
+      clearInterval(timer)
+      h.onUsage && h.onUsage({ totalTokens: 12 })
+      h.onDone && h.onDone({ aborted: false })
+    }, 20)
+    return {
+      cancel: () => {
+        clearInterval(timer)
+        h.onDone && h.onDone({ aborted: true })
+      },
+    }
+  },
+  quickImage: () => Promise.resolve({ ok: false, error: 'dev 预览不支持生图' }),
+  quickCancelImage: () => false,
+  quickReadImage: () => '',
+  quickSaveImageAs: () => ({ ok: false, unsupported: true }),
+  // 工作台本地会话：dev 预览用 localStorage 隔离模拟（不进入 pi）
+  wbList: () => {
+    try {
+      const m = JSON.parse(localStorage.getItem('pideck.wb.dev') || '{}')
+      return Object.values(m).map(s => ({ ...s, messages: undefined }))
+    } catch (_) { return [] }
+  },
+  wbGet: id => {
+    try { return JSON.parse(localStorage.getItem('pideck.wb.dev') || '{}')[id] || null } catch (_) { return null }
+  },
+  wbSave: session => {
+    try {
+      const m = JSON.parse(localStorage.getItem('pideck.wb.dev') || '{}')
+      m[session.id] = session
+      localStorage.setItem('pideck.wb.dev', JSON.stringify(m))
+      return true
+    } catch (_) { return false }
+  },
+  wbRemove: id => {
+    try {
+      const m = JSON.parse(localStorage.getItem('pideck.wb.dev') || '{}')
+      const cur = m[id] || null
+      delete m[id]
+      localStorage.setItem('pideck.wb.dev', JSON.stringify(m))
+      return cur
+    } catch (_) { return null }
+  },
+  wbClear: () => {
+    try {
+      const m = JSON.parse(localStorage.getItem('pideck.wb.dev') || '{}')
+      localStorage.setItem('pideck.wb.dev', '{}')
+      return Object.values(m)
+    } catch (_) { return [] }
+  },
+  gitRepo: () => false,
+  gitSummary: () => ({ ok: false, notGit: true }),
+  gitRollbackFile: () => ({ ok: false, notGit: true }),
+  gitRollbackRound: () => ({ ok: false, notGit: true }),
 }

@@ -19,6 +19,17 @@ function copyCore() {
       for (const name of readdirSync(sharedDir)) {
         if (name.endsWith('.cjs')) copyFileSync(resolve(sharedDir, name), resolve(outDir, name))
       }
+      // 内置 pi 扩展（审批门等）随包分发，供 --extension 显式加载
+      try {
+        const extSrc = resolve(ROOT, 'public', 'extensions')
+        const extOut = resolve(ROOT, 'dist', 'extensions')
+        mkdirSync(extOut, { recursive: true })
+        for (const name of readdirSync(extSrc)) {
+          if (name.endsWith('.js')) copyFileSync(resolve(extSrc, name), resolve(extOut, name))
+        }
+      } catch (e) {
+        console.warn('[pideck-copy-core] 复制内置扩展失败：', e && e.message)
+      }
       // 生产包去掉开发态入口
       const pjPath = resolve(ROOT, 'dist', 'plugin.json')
       try {

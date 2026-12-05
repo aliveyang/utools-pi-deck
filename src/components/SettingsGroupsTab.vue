@@ -23,6 +23,7 @@ const emit = defineEmits(['saveGroup', 'deleteGroup', 'refreshModels', 'editingC
 
 const editing = ref(null)
 const editOrigRiskKeys = ref(new Set())
+const editOrigToolset = ref({ mcp: 'off', ext: false })
 const editContextFiles = ref([])
 const editSkills = ref([])
 const showAdvanced = ref(false)
@@ -95,6 +96,7 @@ function editGroup(g) {
   if (!g) return
   const base = g.tool || TOOL_PRESETS.read
   editOrigRiskKeys.value = riskKeysOf(base)
+  editOrigToolset.value = { mcp: base.mcp || 'off', ext: !!base.ext }
   editing.value = {
     ...g,
     tool: {
@@ -115,6 +117,7 @@ function openGroupById(id) {
 
 function addGroup() {
   editOrigRiskKeys.value = new Set()
+  editOrigToolset.value = { mcp: 'off', ext: false }
   editing.value = newGroup()
   showAdvanced.value = false
   refreshEditEnv()
@@ -146,6 +149,14 @@ function saveGroup() {
     if (!editOrigRiskKeys.value.has(k)) { addedRisk = true; break }
   }
   if (addedRisk) {
+    confirm('riskSave', doSaveGroup)
+    return
+  }
+  // 启用 MCP 或扩展等于引入新工具集：同样需要显式确认
+  const addedToolset =
+    (editOrigToolset.value.mcp === 'off' && e.tool.mcp !== 'off') ||
+    (!editOrigToolset.value.ext && !!e.tool.ext)
+  if (addedToolset) {
     confirm('riskSave', doSaveGroup)
     return
   }

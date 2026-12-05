@@ -12,6 +12,7 @@ const props = defineProps({
   images: { type: Array, default: () => [] },
   attachedFiles: { type: Array, default: () => [] },
   skills: { type: Array, default: () => [] },
+  templates: { type: Array, default: () => [] },
   files: { type: Array, default: () => [] },
   filesLoading: { type: Boolean, default: false },
   activeGroup: { type: Object, required: true },
@@ -25,14 +26,27 @@ const props = defineProps({
   isMac: { type: Boolean, default: false },
   pendingRiskConfirm: { type: Boolean, default: false },
   activeRiskSummary: { type: String, default: '' },
+  quickMode: { type: Boolean, default: false },
+  quickKind: { type: String, default: 'chat' },
+  targetLang: { type: String, default: '中英互译' },
+  pendingApproval: { type: Object, default: null },
+  canSteer: { type: Boolean, default: false },
+  editingMessage: { type: Boolean, default: false },
 })
 
 const emit = defineEmits([
   'update:modelValue', 'send', 'cancel', 'confirmRisk', 'cancelRisk',
   'readImageFile', 'removeImage', 'addFile', 'removeFile',
   'requestFiles', 'preview', 'toggleSendKey',
-  'updateGroup', 'pickCwd', 'openGroupSettings', 'notify',
+  'updateGroup', 'pickCwd', 'openGroupSettings', 'notify', 'setTargetLang', 'resolveApproval', 'cancelEdit',
 ])
+
+const QUICK_LANGS = ['中英互译', '中文', '英文', '日文', '韩文']
+const placeholderText = computed(() => props.quickMode
+  ? (props.quickKind === 'translate'
+    ? '粘贴或选中要翻译的内容，Ctrl+Enter 翻译'
+    : '输入消息，可粘贴图片，Ctrl+Enter 发送')
+  : '给 pi 发消息，可粘贴/拖拽图片，/ 技能，@ 文件')
 
 const inputEl = ref(null)
 const fileInputEl = ref(null)
@@ -48,12 +62,25 @@ const filteredSkills = computed(() => {
   const q = skillFilter.value.toLowerCase()
   return q ? props.skills.filter(s => s.name.toLowerCase().includes(q) || s.description.toLowerCase().includes(q)) : props.skills
 })
+const filteredTemplates = computed(() => {
+  const q = skillFilter.value.toLowerCase()
+  return q
+    ? props.templates.filter(t => t.name.toLowerCase().includes(q) || String(t.description || '').toLowerCase().includes(q))
+    : props.templates
+})
 const filteredFiles = computed(() => {
   const q = fileFilter.value.toLowerCase()
   return q ? props.files.filter(f => f.path.toLowerCase().includes(q)).slice(0, 40) : props.files.slice(0, 40)
 })
-const menuItems = computed(() =>
-  showSkillMenu.value ? filteredSkills.value : showFileMenu.value ? filteredFiles.value : [])
+const menuItems = computed(() => {
+  if (showSkillMenu.value) {
+    return [
+      ...filteredSkills.value.map(s => ({ kind: 'skill', ...s })),
+      ...filteredTemplates.value.map(t => ({ kind: 'template', ...t })),
+    ]
+  }
+  return showFileMenu.value ? filteredFiles.value : []
+})
 
 function focusInput(pos) {
   const apply = () => {
@@ -102,6 +129,15 @@ function insertToken(regex, marker, replacement) {
 function insertSkill(skill) {
   insertToken(/(?:^|[\s(（])\/[a-zA-Z0-9-]*$/, '/', `/skill:${skill.name} `)
 }
+function insertTemplate(template) {
+  insertToken(/(?:^|[\s(（])\/[^\s]*$/, '/', `/${template.name} `)
+}
+function applyMenuItem(item) {
+  if (!item) return
+  if (item.kind === 'template') insertTemplate(item)
+  else if (item.kind === 'skill') insertSkill(item)
+  else insertFile(item)
+}
 function insertFile(f) {
   insertToken(/(?:^|[\s(（])@[^\s]*$/, '@', `@${f.path} `)
 }
@@ -109,6 +145,7 @@ function insertFile(f) {
 function onInput(e) {
   const val = e.target.value
   emit('update:modelValue', val)
+  if (props.quickMode) { closeMenus(); return }
   const before = val.slice(0, e.target.selectionStart)
   const skillM = /(?:^|[\s(（])\/([a-zA-Z0-9-]*)$/.exec(before)
   const fileM = /(?:^|[\s(（])@([^\s]*)$/.exec(before)
@@ -134,8 +171,7 @@ function onKeydown(e) {
       const item = menuItems.value[menuIndex.value]
       if (item) {
         e.preventDefault()
-        if (showSkillMenu.value) insertSkill(item)
-        else insertFile(item)
+        applyMenuItem(item)
         return
       }
     }
@@ -185,6 +221,13 @@ function onDrop(e) {
 }
 
 function pickAttachments() {
+  if (props.quickMode) {
+    if (fileInputEl.value) {
+      fileInputEl.value.value = ''
+      fileInputEl.value.click()
+    }
+    return
+  }
   if (window.piBridge && window.piBridge.pickFiles) {
     const picked = window.piBridge.pickFiles()
     if (Array.isArray(picked)) {
@@ -213,6 +256,24 @@ const canSend = computed(() => !!(props.modelValue.trim() || props.images.length
     @dragleave="onDragLeave"
     @drop.prevent="onDrop"
   >
+    <div v-if="editingMessage" class="edit-bar">
+      <span>正在编辑历史消息，发送后将从这条消息重新开始</span>
+      <button class="mini-btn" @click="emit('cancelEdit')">取消编辑</button>
+    </div>
+
+    <div v-if="pendingApproval" class="approval-bar">
+      <div class="approval-text">
+        <strong>Pi 请求执行高风险操作</strong>：{{ pendingApproval.title }}
+      </div>
+      <div class="approval-actions">
+        <button
+          v-for="opt in pendingApproval.options" :key="opt"
+          class="mini-btn" :class="{ danger: opt === '拒绝' }"
+          @click="emit('resolveApproval', opt, pendingApproval)"
+        >{{ opt }}</button>
+      </div>
+    </div>
+
     <div v-if="pendingRiskConfirm" class="risk-confirm-bar">
       <div class="risk-confirm-text">
         <strong>当前分组启用了高风险权限</strong>：{{ activeRiskSummary }}；工作区：<code>{{ cwdLabel }}</code>
@@ -236,15 +297,15 @@ const canSend = computed(() => !!(props.modelValue.trim() || props.images.length
       </div>
 
       <div v-if="showSkillMenu" class="suggest-menu">
-        <div class="suggest-head">技能</div>
+        <div class="suggest-head">技能与模板</div>
         <button
-          v-for="(s, si) in filteredSkills" :key="s.name" class="suggest-item"
-          :class="{ active: si === menuIndex }" @click="insertSkill(s)" @mouseenter="menuIndex = si"
+          v-for="(item, si) in menuItems" :key="item.kind + ':' + item.name" class="suggest-item"
+          :class="{ active: si === menuIndex }" @click="applyMenuItem(item)" @mouseenter="menuIndex = si"
         >
-          <span class="suggest-name">/skill:{{ s.name }}</span>
-          <span class="suggest-desc">{{ s.description }}</span>
+          <span class="suggest-name">{{ item.kind === 'template' ? '/' : '/skill:' }}{{ item.name }}</span>
+          <span class="suggest-desc">{{ item.description || (item.kind === 'template' ? '提示词模板' : '') }}</span>
         </button>
-        <div v-if="!filteredSkills.length" class="suggest-empty">无匹配技能</div>
+        <div v-if="!menuItems.length" class="suggest-empty">无匹配技能或模板</div>
       </div>
 
       <div v-if="showFileMenu" class="suggest-menu">
@@ -258,11 +319,18 @@ const canSend = computed(() => !!(props.modelValue.trim() || props.images.length
         <div v-if="!filteredFiles.length" class="suggest-empty">{{ filesLoading ? '正在扫描工作区文件…' : '无匹配文件' }}</div>
       </div>
 
+      <div v-if="quickMode && quickKind === 'translate'" class="lang-chips">
+        <button
+          v-for="l in QUICK_LANGS" :key="l" class="lang-chip"
+          :class="{ active: targetLang === l }" @click="emit('setTargetLang', l)"
+        >{{ l }}</button>
+      </div>
+
       <div class="prompt-row">
         <span class="prompt-caret">›</span>
         <textarea
           ref="inputEl" :value="modelValue" class="input" rows="2"
-          placeholder="给 pi 发消息，可粘贴/拖拽图片，/ 技能，@ 文件"
+          :placeholder="placeholderText"
           @paste="onPaste" @input="onInput" @keydown="onKeydown"
         />
       </div>
@@ -273,7 +341,7 @@ const canSend = computed(() => !!(props.modelValue.trim() || props.images.length
           <Icon name="paperclip" :size="13" />
         </button>
         <StatusReadout
-          v-if="variant === 'console'"
+          v-if="variant === 'console' && !quickMode"
           variant="composer"
           :group="activeGroup"
           :models="models"
@@ -289,6 +357,9 @@ const canSend = computed(() => !!(props.modelValue.trim() || props.images.length
         <span class="spacer"></span>
         <button class="sendkey" @click="emit('toggleSendKey')" title="点击切换发送键">
           {{ sendKeyMode === 'enter' ? 'Enter 发送' : (isMac ? 'Cmd+回车 发送' : 'Ctrl+回车 发送') }}
+        </button>
+        <button v-if="running && canSteer && canSend" class="send-btn" title="插话：当前工具回合结束后注入" @click="emit('send')">
+          <Icon name="send" :size="14" :stroke="1.9" />
         </button>
         <button v-if="running" class="send-btn stop" @click="emit('cancel')" title="停止"><Icon name="stop" :size="12" /></button>
         <button v-else class="send-btn" @click="emit('send')" :disabled="!canSend" title="发送"><Icon name="send" :size="14" :stroke="1.9" /></button>
@@ -366,13 +437,42 @@ const canSend = computed(() => !!(props.modelValue.trim() || props.images.length
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
   font-size: 11.5px; color: var(--warn-ink);
 }
+.approval-bar {
+  max-width: var(--measure); margin: 8px auto 0; padding: 8px 10px;
+  border-radius: var(--r-sm); border: 1px solid var(--danger);
+  background: var(--danger-soft); color: var(--ink);
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 11.5px;
+}
+.edit-bar {
+  max-width: var(--measure); margin: 8px auto 0; padding: 6px 10px;
+  border-radius: var(--r-sm); border: 1px solid var(--accent); background: var(--accent-soft);
+  color: var(--ink-2); display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 11.5px;
+}
+.approval-text { min-width: 0; line-height: 1.5; word-break: break-all; }
+.approval-text strong { color: var(--danger); font-weight: 500; }
+.approval-actions { display: flex; gap: 5px; flex: none; }
+.approval-actions .mini-btn { border-color: var(--danger); color: var(--danger); background: var(--paper); }
+.approval-actions .mini-btn:hover { background: var(--danger); color: var(--paper); }
+.approval-actions .mini-btn.danger { color: var(--ink-2); border-color: var(--line-2); }
+.approval-actions .mini-btn.danger:hover { background: var(--ink); color: var(--paper); }
 .risk-confirm-text { min-width: 0; line-height: 1.45; }
 .risk-confirm-text code { font-size: 11px; color: var(--ink); word-break: break-all; }
 .risk-confirm-actions { display: flex; gap: 6px; flex: none; }
 
+.lang-chips { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; margin-bottom: 6px; }
+.lang-chip {
+  font-size: 10.5px; padding: 3px 8px; border-radius: 10px; color: var(--ink-3);
+  border: 1px solid var(--line); background: var(--paper);
+  transition: color .14s var(--ease), border-color .14s var(--ease), background .14s var(--ease);
+}
+.lang-chip:hover { color: var(--ink-2); border-color: var(--line-2); }
+.lang-chip.active { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
+
 /* 经典布局：盒式输入框 */
 .composer.v-classic { padding: 10px 18px 14px; }
 .composer.v-classic .risk-confirm-bar { max-width: none; margin: 0 0 8px; }
+.composer.v-classic .approval-bar { max-width: none; margin: 0 0 8px; }
+.composer.v-classic .edit-bar { max-width: none; margin: 0 0 8px; }
 .composer.v-classic .composer-inner {
   max-width: none; padding: 9px 11px 7px; border: 1px solid var(--line-2);
   border-radius: 10px; background: var(--paper);

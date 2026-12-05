@@ -146,6 +146,9 @@ function normalizePrefs(raw) {
     sendKey: src.sendKey === 'enter' ? 'enter' : 'ctrl',
     layout: src.layout === 'console' ? 'console' : 'classic',
     activeId: (typeof src.activeId === 'string' && src.activeId) ? src.activeId : 'chat',
+    mode: src.mode === 'quick' || src.mode === 'workbench' ? src.mode : '',
+    activeQuickId: (typeof src.activeQuickId === 'string' && src.activeQuickId) ? src.activeQuickId : 'q-chat',
+    notify: src.notify !== false,
   }
 }
 

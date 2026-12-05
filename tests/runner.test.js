@@ -166,4 +166,63 @@ describe('runner 审计与工具判定', () => {
     expect(calls).toBe(2)
     expect(d).toEqual([{ provider: 'p', model: 'm2', display: 'p/m2' }])
   })
+
+  it('并发上限 2 路：第三个任务排队，释放后自动启动；stopAll 取消全部', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'pideck-runner-q-'))
+    const fakeCli = join(tmp, 'cli.js')
+    const children = []
+    const events = []
+    const core = {
+      applyLeanSystemPrompt: o => o,
+      resolvePi: () => ({ node: process.execPath, cli: fakeCli }),
+      buildArgs: () => [fakeCli],
+      effectiveCwd: () => tmp,
+      makeLineBuffer: () => ({ value: '' }),
+      makeTextStream: () => ({ push: () => '', end: () => '' }),
+      pushChunk: (_buf, _chunk, cb) => cb({ type: 'agent_settled' }),
+      mapPiEvent: rec => rec.type === 'agent_settled',
+    }
+    try {
+      const runner = createRunner({
+        core,
+        spawn: () => {
+          const c = new EventEmitter()
+          c.stdout = new EventEmitter()
+          c.stderr = new EventEmitter()
+          c.killed = false
+          c.kill = () => { c.killed = true }
+          children.push(c)
+          return c
+        },
+      })
+      const handlers = n => ({
+        onDone: p => events.push(['done', n, !!(p && p.aborted)]),
+        onQueue: q => events.push(['queue', n, q.position]),
+        onStart: () => events.push(['start', n]),
+      })
+      const base = { cwd: tmp, prompt: 'x', tool: { list: ['read'] } }
+      const r1 = runner.run({ ...base, sessionId: 'pideck-q001' }, handlers(1))
+      const r2 = runner.run({ ...base, sessionId: 'pideck-q002' }, handlers(2))
+      const r3 = runner.run({ ...base, sessionId: 'pideck-q003' }, handlers(3))
+      expect(children).toHaveLength(2)
+      expect(r1.queued).toBe(false)
+      expect(r2.queued).toBe(false)
+      expect(r3.queued).toBe(true)
+      expect(r3.position).toBe(1)
+      expect(events).toContainEqual(['queue', 3, 1])
+
+      // 释放一个 slot → 第三个任务自动启动
+      children[0].stdout.emit('data', Buffer.from('x'))
+      expect(children).toHaveLength(3)
+      expect(events).toContainEqual(['done', 1, false])
+      expect(events).toContainEqual(['start', 3])
+
+      // 全部停止：两个活跃任务都以 aborted 收口
+      expect(runner.stopAll()).toBe(true)
+      expect(events.filter(e => e[0] === 'done' && e[2] === true).length).toBe(2)
+      expect(runner.queueInfo()).toMatchObject({ active: 0, max: 2, queue: [] })
+    } finally {
+      try { rmSync(tmp, { recursive: true, force: true }) } catch (_) {}
+    }
+  })
 })

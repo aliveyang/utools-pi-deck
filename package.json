@@ -1,8 +1,8 @@
 {
   "name": "pideck",
-  "version": "1.0.3",
+  "version": "2.0.0",
   "private": true,
-  "description": "PiDeck - uTools 内的 pi 快速对话面板",
+  "description": "PiDeck - uTools 内的双模式 AI 助手（快速对话 / 翻译 / 生图 + Pi 工作台）",
   "scripts": {
     "dev": "vite",
     "build": "vite build",

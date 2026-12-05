@@ -331,4 +331,34 @@ describe('preload.js 安全边界契约', () => {
       core.setPathOverrides({ nodePath: '', piCliPath: '' })
     }
   })
+
+  it('pickSkillDir 只接受含 SKILL.md 的目录并持久化，removeSkillDir 可移除', async () => {
+    const skillDir = join(root, 'custom-skills')
+    const emptyDir = join(root, 'empty-dir')
+    mkdirSync(skillDir, { recursive: true })
+    mkdirSync(emptyDir, { recursive: true })
+    writeFileSync(join(skillDir, 'SKILL.md'), '---\nname: custom-skill\ndescription: custom\n---\n')
+
+    const bridge = loadPreloadWithMocks({
+      localRoot,
+      tempRoot,
+      dialogQueue: [[emptyDir], [skillDir]],
+    })
+    expect(bridge.pickSkillDir().ok).toBe(false)
+    const picked = bridge.pickSkillDir()
+    expect(picked.ok).toBe(true)
+    expect(picked.path).toBe(realpathSync(skillDir))
+
+    const state = await bridge.skillStateAsync('')
+    expect(state.approved).toContain(realpathSync(skillDir))
+    expect(state.skills.some(s => s.name === 'custom-skill')).toBe(true)
+    expect(await bridge.listSkillsAsync('')).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: 'custom-skill' }),
+    ]))
+
+    expect(bridge.removeSkillDir(picked.path).ok).toBe(true)
+    const after = await bridge.skillStateAsync('')
+    expect(after.approved).not.toContain(realpathSync(skillDir))
+    expect(after.skills.some(s => s.name === 'custom-skill')).toBe(false)
+  })
 })

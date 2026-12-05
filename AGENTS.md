@@ -19,30 +19,36 @@ PiDeck/
 ├─ public/
 │  ├─ plugin.json          # uTools 插件清单（构建复制到 dist/）
 │  ├─ preload.js           # 渲染层 ↔ Node/uTools 桥接层（保持明文、最小化）
+│  ├─ extensions/          # 内置 pi 扩展（审批门 / Plan / Todo / Subagent，明文 .js）
 │  └─ logo.png             # 原创插件图标（256×256 RGBA PNG）
 ├─ shared/                 # Preload 与 dev-server 共用 Node 模块（明文 .cjs）
 │  ├─ pi-core.cjs          # pi CLI 定位、JSONL 解析、权限参数拼装、文件/技能扫描
-│  ├─ rpc-engine.cjs       # pi --mode rpc 长驻进程池与会话隔离
-│  ├─ runner.cjs           # 进程调度、审计包装、异步模型列表与终端登录脚本
+│  ├─ rpc-engine.cjs       # pi --mode rpc 长驻进程池（按 sessionId 隔离）与扩展 UI 应答
+│  ├─ runner.cjs           # 并发 2 路调度/排队、审计包装、异步模型列表与终端登录脚本
+│  ├─ quick-config.cjs     # 快速模式供应商配置（本机 quick.json，Key 只进不出）
+│  ├─ quick-api.cjs        # OpenAI 兼容流式对话/模型列表/生图（Node 内置 http）
+│  ├─ workbench-store.cjs  # 工作台会话全文与索引（本机插件数据目录，不同步）
+│  ├─ git-tools.cjs        # Git 快照、本轮 diff、单文件/单轮回滚（非 Git 只读）
 │  ├─ audit.cjs            # 本地脱敏操作审计（getPluginLocalDataPath()/audit 按天 JSONL）
 │  ├─ config.cjs           # ~/.pi/agent/{settings,models}.json 读写（密钥不回传渲染层）
 │  └─ local-store.cjs      # 本地临时缓存、本机配置/状态、临时图片落盘/清理、安全校验
 ├─ src/                    # Vue 3 + Vite 前端界面层
-│  ├─ App.vue              # 主面板协调层、对话调度、高风险首次发送确认
+│  ├─ App.vue              # 主面板协调层（双模式路由、按会话运行态、审批与 diff）
 │  ├─ constants.js         # 全局共享常量与风险判定纯函数
 │  ├─ storage.js           # 存储分级封装（dbStorage 仅存用户数据；缓存走本地目录）
-│  ├─ groups.js            # 分组与工具权限模型
-│  ├─ sessions.js          # 会话分 key 存储 + 索引维护与损坏重建
+│  ├─ groups.js            # 工作台分组与工具权限模型
+│  ├─ quick/               # 快速模式分组模型（与工作台分组隔离）
+│  ├─ sessions.js          # 双模式会话：快速走 dbStorage，工作台走本机会话文件
 │  ├─ format.js            # 先转义后渲染的轻量 Markdown → HTML
 │  ├─ dev-bridge.js        # 无 uTools 时的浏览器预览 mock 桥（与 preload 对齐）
-│  ├─ components/          # UI 组件（Sidebar/TopRail/StatusReadout/Composer/TurnList/HistoryDrawer/SettingsModal+4Tab/EnvBanner/Icon）
+│  ├─ components/          # UI 组件（含 ModeSwitch/QuickImageComposer/WorkbenchBar/ForkPicker）
 │  └─ composables/         # 组合式状态（usePiEnv / usePrefs / useToast / useConfirm / useSessionFilter）
 ├─ tests/                  # Vitest 单元测试
 ├─ .agents/skills/         # 项目级 AI 开发与审核自检 Skills
 │  ├─ utools-plugin-dev/
 │  └─ utools-plugin-selfcheck/
 ├─ dev-server-plugin.mjs   # dev-only Vite 中间件（/__pideck/api/*，仅放行本机 Origin/Host）
-├─ vite.config.mjs         # 生产构建（IIFE + 复制 shared/*.cjs + 剥离 development + HTML 兼容改写）
+├─ vite.config.mjs         # 生产构建（IIFE + 复制 shared/*.cjs 与 extensions/*.js + 剥离 development + HTML 兼容改写）
 └─ dist/                   # 最终打包提交到 uTools 的产物目录（不纳入 Git）
 ```
 
@@ -116,6 +122,14 @@ PiDeck/
 5. **高风险工具最小默认权限与确认**：
    - 默认分组均为「纯文本」或「只读」，`tool.trust` 默认为 `false`（默认传 `--no-approve`，不自动批准项目级 `.pi` 配置）。
    - 分组设置页新增开启 `edit`/`write`/`bash`/`powershell` 或 `trust` 时需两步确认，并在 UI 标红提示；会话首次触发含高风险权限的发送前，须在输入区上方弹出确认条让用户确认生效权限与工作区目录。
+   - 工作台运行时必须通过 `--extension extensions/pideck-approval.js` 加载审批门；每个高风险工具调用只提供「允许本次 / 允许本会话 / 拒绝」，**不提供全局“总是允许”记忆**。审批是 UX 护栏，不是 OS 级沙箱。
+   - 自定义技能目录只能通过原生 `pickSkillDir()` 登记并写入本机 `config.json` 的 `approvedSkillDirs`，渲染层不得直接追加路径；移除只删登记项，不删磁盘文件。
+6. **快速模式与工作台新增通道边界**：
+   - `quick*` 只接受 `providerId` / 模型 / 消息；API Key 解析与 HTTP 请求全部在 Node 侧完成，消息结构与体积在 `preload.js` 校验，`providerId` 只能命中本机 `quick.json`。
+   - `workbenchCommand` 仅允许白名单命令（`get_session_stats` / `compact` / `get_fork_messages` / `fork` / `clone` / `steer` / `follow_up` / `abort` / `set_session_name` / `get_state`），`sessionId` 必须匹配 `PI_SESSION_ID_RE`；禁止渲染层注入任意进程 flags。
+   - `wb*` 的会话 id 必须匹配 `s-[a-z0-9]{4,60}`，单会话写入上限 16 MB；`git*` 的 snapshot ref 只接受 7–40 位十六进制，路径必须经 `resolveWithin()` 落在已授权工作区内，回滚失败的文件移入本机 `trash/` 而非硬删除。
+   - MCP 配置由 `shared/mcp-store.cjs` 直接读写 `~/.pi/agent/mcp.json` / `<cwd>/.pi/mcp.json`（名称、URL、命令与参数均校验，返回值隐去 env/headers）；`mcpListAsync` 只额外调用固定只读的 `pi mcp list --json` 补充连接状态，不接受渲染层参数。
+   - 内置扩展（`extensions/*.js`）保持明文可读；Plan/Todo/Subagent 仅在分组显式开启「扩展」时加载。
 
 ---
 
@@ -125,16 +139,16 @@ PiDeck/
 
 | 数据类别 | 存储机制 / API | 生命周期 | 账号云同步 | PiDeck 示例 |
 | --- | --- | --- | --- | --- |
-| **用户数据** | `utools.db` / `utools.dbStorage` | 长期 | **是** | 分组配置（`pideck.groups.v1`）、激活分组、用户偏好、会话索引与消息（`pideck.session.<id>`） |
-| **应用本地数据** | `utools.getPluginLocalDataPath()`（降级 `~/.pideck/`） | 长期（本机） | **否** | 操作审计 JSONL（`audit/`）、本地引擎与路径覆盖配置（`config.json`）、高频草稿（`state.json`：`pideck.drafts.v1`）、粘贴/发送的本地图片（`images/`，30 天 / 200 MB 上限且随会话清理） |
+| **用户数据** | `utools.db` / `utools.dbStorage` | 长期 | **是** | 工作台分组配置（`pideck.groups.v1`）、快速分组（`pideck.quickGroups.v1`）、激活分组、用户偏好、快速会话索引与消息（`pideck.session.<id>` / `pideck.sessions.idx`） |
+| **应用本地数据** | `utools.getPluginLocalDataPath()`（降级 `~/.pideck/`） | 长期（本机） | **否** | 工作台会话全文与索引（`workbench/`）、快速供应商配置与 Key（`quick.json`）、操作审计 JSONL（`audit/`）、本地引擎与路径覆盖配置（`config.json`）、高频草稿（`state.json`：`pideck.drafts.v1`）、粘贴/发送/生成图片（`images/`，30 天 / 200 MB 上限且随会话清理）、回滚回收目录（`trash/`） |
 | **临时 / 可重建缓存** | `utools.getPluginTempPath()`（降级 `os.tmpdir()` / 浏览器 `localStorage`） | 运行期 / 短期 | **否** | 模型列表缓存（`models`）、技能列表缓存（`skills`）、默认配置缓存（`defaults`）、终端登录/安装临时脚本 |
-| **用户导出文件** | `utools.showSaveDialog()` / `utools.getPath('downloads')` | 用户管理 | **否** | 会话 Markdown 导出、操作记录导出 |
+| **用户导出文件** | `utools.showSaveDialog()` / `utools.getPath('downloads')` | 用户管理 | **否** | 会话 Markdown 导出、操作记录导出、生成图片另存 |
 
 ### 强制规则
 
 1. **严禁向 `utools.db` / `utools.dbStorage` 写入非用户数据**：禁止写入缓存、日志、高频草稿/临时标记、搜索索引、临时数据、Base64 大图片、操作记录或下载文件。
 2. **IPC 序列化契约**：向 `utools.dbStorage.setItem` 写入时必须先 `JSON.stringify`，避免 Vue Reactive Proxy 经过 Electron IPC 克隆失败；读取时兼容旧对象与 JSON 字符串。
-3. **单文档上限与拆分**：`utools.db` 单文档最大 **1 MB**，更新已有文档需携带最新 `_rev`；集合型数据（如历史会话）必须按单条分 key 存储并维护轻量索引（参考 `src/sessions.js`），写入前通过 `fitSessionBudget()` 控制在 850 KB 以内，避免超限失败与同步冲突。
+3. **单文档上限与拆分**：`utools.db` 单文档最大 **1 MB**，更新已有文档需携带最新 `_rev`；集合型数据（如快速历史会话）必须按单条分 key 存储并维护轻量索引（参考 `src/sessions.js`），快速会话写入前通过 `fitSessionBudget()` 控制在 850 KB 以内。工作台会话全文与索引存本机 `workbench/`（`shared/workbench-store.cjs`，16 MB/会话裁剪），**严禁再写入同步库**；v1.0.3 旧会话由 `sessions.js` 一次性迁移到本机目录，确认本地写入成功后才移除同步副本。
 4. **本地与临时目录边界**：`getPluginLocalDataPath()` 在卸载后仍可能保留，需自行做版本兼容与空间清理；`getPluginTempPath()` 在插件退出或 uTools 退出时会被系统清理，不得存重要持久数据。
 
 ---

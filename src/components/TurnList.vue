@@ -20,8 +20,10 @@ defineProps({
   sendKeyChip: { type: String, default: 'Ctrl+↵' },
   onboardingState: { type: String, default: '' }, // '' | 'need-node' | 'need-pi' | 'need-model'
   envInfo: { type: Object, default: null },
+  quickMode: { type: Boolean, default: false },
+  canEdit: { type: Boolean, default: false },
 })
-const emit = defineEmits(['earlier', 'chip', 'copy', 'link', 'preview', 'regenerate', 'installPi', 'openConfig', 'recheckEnv'])
+const emit = defineEmits(['earlier', 'chip', 'copy', 'link', 'preview', 'regenerate', 'installPi', 'openConfig', 'recheckEnv', 'copyImage', 'saveImage', 'rollbackFile', 'rollbackRound', 'edit', 'cancelSubagent'])
 </script>
 
 <template>
@@ -29,7 +31,7 @@ const emit = defineEmits(['earlier', 'chip', 'copy', 'link', 'preview', 'regener
     <!-- 空态：未就绪时显示三步上手引导卡；就绪后显示快捷示例 -->
     <div v-if="!total" class="empty">
       <span class="empty-mark">π</span>
-      <template v-if="onboardingState">
+      <template v-if="onboardingState && !quickMode">
         <div class="onboard-card">
           <div class="onboard-title">3 步完成准备，即可开始对话</div>
           <div class="onboard-step" :class="{ done: onboardingState !== 'need-node' }">
@@ -76,8 +78,10 @@ const emit = defineEmits(['earlier', 'chip', 'copy', 'link', 'preview', 'regener
           <button v-for="c in chips" :key="c" class="chip" @click="emit('chip', c)">{{ c }}</button>
         </div>
         <div class="empty-keys">
-          <kbd>/</kbd><span>技能</span>
-          <kbd>@</kbd><span>文件</span>
+          <template v-if="!quickMode">
+            <kbd>/</kbd><span>技能</span>
+            <kbd>@</kbd><span>文件</span>
+          </template>
           <kbd>{{ sendKeyChip }}</kbd><span>发送</span>
         </div>
       </template>
@@ -95,10 +99,17 @@ const emit = defineEmits(['earlier', 'chip', 'copy', 'link', 'preview', 'regener
       :running="running"
       :is-last="hiddenCount + i === total - 1"
       :run-phase="runPhase"
+      :can-edit="canEdit"
       @copy="emit('copy', $event)"
       @link="emit('link', $event)"
       @preview="emit('preview', $event)"
       @regenerate="emit('regenerate')"
+      @copy-image="emit('copyImage', $event)"
+      @save-image="emit('saveImage', $event)"
+      @rollback-file="emit('rollbackFile', $event)"
+      @rollback-round="emit('rollbackRound', $event)"
+      @edit="emit('edit', $event)"
+      @cancel-subagent="emit('cancelSubagent', $event)"
     />
 
     <div v-if="usage" class="usage">{{ usage }}</div>

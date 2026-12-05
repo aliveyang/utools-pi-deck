@@ -1,23 +1,24 @@
 <script setup>
 // 设置 -> 对话默认（界面布局、响应模式、默认工作目录、发送快捷键、清空对话）
-import { computed } from 'vue'
+import { computed, ref, onMounted } from 'vue'
 import { useConfirm } from '../composables/useConfirm.js'
+import { fmtSize } from '../constants.js'
 import Icon from './Icon.vue'
 
 const props = defineProps({
   layout: { type: String, default: 'classic' },
-  engine: { type: String, default: 'json' },
-  rpcStatus: { type: String, default: '' },
   defaultCwd: { type: String, default: '' },
   sendKeyMode: { type: String, default: 'ctrl' },
   isMac: { type: Boolean, default: false },
   displayCwd: { type: Function, required: true },
   workspaceAuthRev: { type: Number, default: 0 },
+  notifyEnabled: { type: Boolean, default: true },
 })
 
 const emit = defineEmits([
-  'setLayout', 'setEngine', 'setDefaultCwd',
+  'setLayout', 'setDefaultCwd',
   'pickDefaultCwd', 'setSendKeyMode', 'clearAllSessions',
+  'clearQuickSessions', 'clearWorkbenchSessions', 'clearImages', 'setNotify',
 ])
 
 const { isConfirming, confirm } = useConfirm()
@@ -29,12 +30,22 @@ const defaultCwdApproved = computed(() => {
   return window.piBridge.isWorkspaceApproved(props.defaultCwd)
 })
 
-function rpcBadgeText(status) {
-  if (status === 'ready') return '后台已预热'
-  if (status === 'warming') return '正在预热…'
-  if (status === 'failed') return '预热失败（自动回退标准模式）'
-  return ''
+// 存储用量（本机插件数据目录）
+const usage = ref(null)
+const usageLoading = ref(false)
+async function loadUsage() {
+  if (!window.piBridge || !window.piBridge.storageUsageAsync) return
+  usageLoading.value = true
+  try { usage.value = await window.piBridge.storageUsageAsync() } catch (_) { usage.value = null } finally {
+    usageLoading.value = false
+  }
 }
+onMounted(loadUsage)
+const usageItems = computed(() => {
+  const items = (usage.value && usage.value.items) || []
+  return items.filter(x => x && x.bytes > 0).sort((a, b) => b.bytes - a.bytes)
+})
+const usageRoot = computed(() => (usage.value && usage.value.root) || '')
 </script>
 
 <template>
@@ -47,22 +58,6 @@ function rpcBadgeText(status) {
       <button class="layout-opt" :class="{ on: layout === 'console' }" @click="emit('setLayout', 'console')">
         <span>控制台<small>顶栏分组 + 转录式对话</small></span>
       </button>
-    </div>
-
-    <div class="field-label">响应模式</div>
-    <div class="engine-row">
-      <label class="engine-opt">
-        <input type="radio" name="engine" value="json" :checked="engine === 'json'" @change="emit('setEngine', 'json')" />
-        <span>标准模式（默认）<small>稳定可靠，历史对话支持跨次续接，每次约 1.5s 启动</small></span>
-      </label>
-      <label class="engine-opt">
-        <input type="radio" name="engine" value="rpc" :checked="engine === 'rpc'" @change="emit('setEngine', 'rpc')" />
-        <span>
-          极速模式
-          <em v-if="engine === 'rpc' && rpcBadgeText(rpcStatus)" class="rpc-tag" :class="rpcStatus">{{ rpcBadgeText(rpcStatus) }}</em>
-          <small>打开即预热几乎零等待；仅保持当前连续对话，退出或切换后从新开始</small>
-        </span>
-      </label>
     </div>
 
     <div class="field-label">默认工作目录</div>
@@ -80,11 +75,42 @@ function rpcBadgeText(status) {
       <button class="choice" :class="{ on: sendKeyMode === 'ctrl' }" @click="emit('setSendKeyMode', 'ctrl')">{{ isMac ? 'Cmd' : 'Ctrl' }}+回车 发送</button>
     </div>
 
-    <div class="field-label">数据</div>
-    <button class="mini-btn danger" @click="confirm('clearAll', () => emit('clearAllSessions'))">
-      <Icon name="trash" :size="12" />{{ isConfirming('clearAll') ? '再点一次确认：清空所有对话' : '清空所有对话' }}
-    </button>
-    <span class="hint">同时删除本机 pi 会话记录文件，无法撤销。</span>
+    <div class="field-label">通知</div>
+    <label class="notify-row">
+      <input type="checkbox" :checked="notifyEnabled" @change="emit('setNotify', $event.target.checked)" />
+      <span>后台任务完成或等待审批时发送系统通知</span>
+    </label>
+
+    <div class="field-label">存储用量</div>
+    <div class="usage-row">
+      <span class="usage-total">{{ usage && usage.ok ? fmtSize(usage.total) : (usageLoading ? '统计中…' : '未知') }}</span>
+      <span v-if="usageRoot" class="usage-root" :title="usageRoot">{{ usageRoot }}</span>
+      <span class="spacer"></span>
+      <button class="mini-btn" :disabled="usageLoading" @click="loadUsage">刷新</button>
+    </div>
+    <div v-if="usageItems.length" class="usage-list">
+      <div v-for="it in usageItems" :key="it.key" class="usage-item">
+        <span>{{ it.key }}</span><span>{{ fmtSize(it.bytes) }}</span>
+      </div>
+    </div>
+    <span v-if="usage && usage.truncated" class="hint">文件数量过多，统计已截断。</span>
+
+    <div class="field-label">数据与清除</div>
+    <div class="data-actions">
+      <button class="mini-btn" @click="confirm('clearQuick', () => emit('clearQuickSessions'))">
+        {{ isConfirming('clearQuick') ? '再点一次确认：清空快速历史' : '清空快速历史' }}
+      </button>
+      <button class="mini-btn" @click="confirm('clearWb', () => emit('clearWorkbenchSessions'))">
+        {{ isConfirming('clearWb') ? '再点一次确认：清空工作台转录' : '清空工作台转录' }}
+      </button>
+      <button class="mini-btn" @click="confirm('clearImages', () => emit('clearImages'))">
+        {{ isConfirming('clearImages') ? '再点一次确认：清空图片缓存' : '清空图片缓存' }}
+      </button>
+      <button class="mini-btn danger" @click="confirm('clearAll', () => emit('clearAllSessions'))">
+        <Icon name="trash" :size="12" />{{ isConfirming('clearAll') ? '再点一次确认：清空所有对话' : '清空所有对话' }}
+      </button>
+    </div>
+    <span class="hint">工作台转录同时删除本机 Pi 会话文件；所有清除均不可撤销。</span>
   </div>
 </template>
 
@@ -93,20 +119,6 @@ function rpcBadgeText(status) {
 .field-label { font-size: 11px; color: var(--ink-3); margin-top: 6px; }
 .field-label:first-child { margin-top: 0; }
 .engine-row { display: flex; gap: 8px; }
-.engine-opt {
-  flex: 1; display: flex; align-items: flex-start; gap: 6px; cursor: pointer;
-  padding: 8px 9px; border-radius: var(--r-sm); background: var(--surface);
-  transition: background .14s var(--ease), box-shadow .14s var(--ease);
-}
-.engine-opt:has(input:checked) { background: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent); }
-.engine-opt span { font-size: 12px; color: var(--ink); }
-.engine-opt small { display: block; font-size: 10.5px; color: var(--ink-3); margin-top: 2px; line-height: 1.4; }
-.rpc-tag {
-  font-style: normal; font-size: 10px; margin-left: 5px; padding: 0 5px; border-radius: 4px;
-  background: var(--surface-2); color: var(--ink-2);
-}
-.rpc-tag.ready { background: var(--ok-soft); color: var(--accent); }
-.rpc-tag.failed { background: var(--danger-soft); color: var(--danger); }
 .layout-opt {
   flex: 1; text-align: left; padding: 8px 9px; border-radius: var(--r-sm); background: var(--surface);
   transition: background .14s var(--ease), box-shadow .14s var(--ease);
@@ -115,4 +127,13 @@ function rpcBadgeText(status) {
 .layout-opt small { display: block; font-size: 10.5px; color: var(--ink-3); margin-top: 2px; }
 .layout-opt:hover { background: var(--surface-2); }
 .layout-opt.on { background: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent); }
+.data-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.notify-row { display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--ink-2); }
+.notify-row input { accent-color: var(--accent); }
+.usage-row { display: flex; align-items: baseline; gap: 8px; font-size: 12px; color: var(--ink); }
+.usage-total { font-weight: 500; }
+.usage-root { font-family: var(--mono); font-size: 10px; color: var(--ink-3); max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.usage-list { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.usage-item { display: inline-flex; gap: 6px; font-size: 10.5px; color: var(--ink-3); }
+.spacer { flex: 1; }
 </style>

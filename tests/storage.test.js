@@ -106,6 +106,9 @@ describe('storage.js 同步库隔离与缓存分级', () => {
       sendKey: 'enter',
       layout: 'console',
       activeId: 'translate',
+      mode: '',
+      activeQuickId: 'q-chat',
+      notify: true,
     })
     // loadPrefsBundle 为纯读，不会提前写盘
     expect(dbStorage.map.has(PREFS_KEY)).toBe(false)
@@ -120,6 +123,9 @@ describe('storage.js 同步库隔离与缓存分级', () => {
       sendKey: 'enter',
       layout: 'console',
       activeId: 'agent',
+      mode: '',
+      activeQuickId: 'q-chat',
+      notify: true,
     })
   })
 })

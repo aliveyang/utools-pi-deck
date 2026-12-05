@@ -237,10 +237,13 @@ export function usePiEnv({ getCwd, showToast, copyText, getLean }) {
     showToast('已复制安装命令，请在终端中运行')
   }
 
-  function prewarmActive() {
+  function prewarmActive(sessionId) {
     if (!window.piBridge || !window.piBridge.prewarmRpc) return Promise.resolve(false)
     rpcStatus.value = 'warming'
-    return window.piBridge.prewarmRpc(getCwd(), { ...(getLean ? getLean() : {}) })
+    const flags = { ...(getLean ? getLean() : {}) }
+    // 进程按 sessionId 隔离：预热必须带当前会话，否则与 run 的进程 key 不一致
+    if (sessionId) flags.sessionId = sessionId
+    return window.piBridge.prewarmRpc(getCwd(), flags)
       .then(ok => {
         rpcStatus.value = ok ? 'ready' : 'failed'
         if (ok) syncDefaultsFromRpc()
