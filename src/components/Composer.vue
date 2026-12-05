@@ -3,6 +3,8 @@
 import { ref, computed, nextTick } from 'vue'
 import Icon from './Icon.vue'
 import StatusReadout from './StatusReadout.vue'
+import QuickStatus from './QuickStatus.vue'
+import { sendKeyLabel, TARGET_LANGS } from '../constants.js'
 
 const IMAGE_FILE_RE = /\.(png|jpe?g|webp|gif|bmp|svg|avif)$/i
 
@@ -19,7 +21,6 @@ const props = defineProps({
   models: { type: Array, default: () => [] },
   defaults: { type: Object, default: () => ({}) },
   cwdLabel: { type: String, default: '~' },
-  engine: { type: String, default: 'json' },
   rpcStatus: { type: String, default: '' },
   running: { type: Boolean, default: false },
   sendKeyMode: { type: String, default: 'ctrl' },
@@ -28,6 +29,10 @@ const props = defineProps({
   activeRiskSummary: { type: String, default: '' },
   quickMode: { type: Boolean, default: false },
   quickKind: { type: String, default: 'chat' },
+  quickProviderName: { type: String, default: '' },
+  quickModelName: { type: String, default: '' },
+  quickInvalid: { type: Boolean, default: false },
+  quickConfigured: { type: Boolean, default: true },
   targetLang: { type: String, default: '中英互译' },
   pendingApproval: { type: Object, default: null },
   canSteer: { type: Boolean, default: false },
@@ -39,13 +44,15 @@ const emit = defineEmits([
   'readImageFile', 'removeImage', 'addFile', 'removeFile',
   'requestFiles', 'preview', 'toggleSendKey',
   'updateGroup', 'pickCwd', 'openGroupSettings', 'notify', 'setTargetLang', 'resolveApproval', 'cancelEdit',
+  'openQuickSettings',
 ])
 
-const QUICK_LANGS = ['中英互译', '中文', '英文', '日文', '韩文']
+const QUICK_LANGS = TARGET_LANGS.filter(Boolean)
+const keyLabel = computed(() => sendKeyLabel(props.sendKeyMode, props.isMac))
 const placeholderText = computed(() => props.quickMode
   ? (props.quickKind === 'translate'
-    ? '粘贴或选中要翻译的内容，Ctrl+Enter 翻译'
-    : '输入消息，可粘贴图片，Ctrl+Enter 发送')
+    ? `粘贴或选中要翻译的内容，可粘贴图片，${keyLabel.value} 翻译`
+    : `输入消息，可粘贴图片，${keyLabel.value} 发送`)
   : '给 pi 发消息，可粘贴/拖拽图片，/ 技能，@ 文件')
 
 const inputEl = ref(null)
@@ -166,8 +173,8 @@ function onKeydown(e) {
   if (showSkillMenu.value || showFileMenu.value) {
     if (e.key === 'ArrowDown') { e.preventDefault(); moveMenu(1); return }
     if (e.key === 'ArrowUp') { e.preventDefault(); moveMenu(-1); return }
-    if (e.key === 'Escape') { e.preventDefault(); closeMenus(); return }
-    if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeMenus(); return }
+    if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && !(e.ctrlKey || e.metaKey))) {
       const item = menuItems.value[menuIndex.value]
       if (item) {
         e.preventDefault()
@@ -199,6 +206,8 @@ function handlePickedBrowserFiles(fileList) {
   for (const file of Array.from(fileList || [])) {
     if ((file.type && file.type.startsWith('image/')) || IMAGE_FILE_RE.test(file.name)) {
       emit('readImageFile', file)
+    } else if (props.quickMode) {
+      emit('notify', '快速模式仅支持图片附件；文件引用请在工作台使用')
     } else if (file.path) {
       emit('notify', '非图片文件需点击回形针按钮通过系统选择器授权，或使用 @ 引用工作区内文件')
     } else {
@@ -245,7 +254,8 @@ function onBrowserFileChange(e) {
   handlePickedBrowserFiles(e.target.files)
 }
 
-const canSend = computed(() => !!(props.modelValue.trim() || props.images.length || props.attachedFiles.length))
+const canSend = computed(() => !!(props.modelValue.trim() || props.images.length ||
+  (!props.quickMode && props.attachedFiles.length)))
 </script>
 
 <template>
@@ -285,12 +295,12 @@ const canSend = computed(() => !!(props.modelValue.trim() || props.images.length
     </div>
 
     <div class="composer-inner">
-      <div v-if="images.length || attachedFiles.length" class="attachments">
+      <div v-if="images.length || (!quickMode && attachedFiles.length)" class="attachments">
         <div v-for="(img, i) in images" :key="'i'+i" class="thumb">
           <img :src="img.dataUrl" alt="已粘贴图片" title="点击放大" @click="emit('preview', img.dataUrl)" />
           <button class="thumb-x" aria-label="移除图片" @click="emit('removeImage', i)"><Icon name="close" :size="10" :stroke="2" /></button>
         </div>
-        <div v-for="(f, i) in attachedFiles" :key="'f'+i" class="file-chip">
+        <div v-for="(f, i) in (!quickMode ? attachedFiles : [])" :key="'f'+i" class="file-chip">
           {{ f.split(/[\\/]/).pop() }}
           <button class="chip-x" aria-label="移除附件" @click="emit('removeFile', i)"><Icon name="close" :size="10" :stroke="2" /></button>
         </div>
@@ -337,9 +347,17 @@ const canSend = computed(() => !!(props.modelValue.trim() || props.images.length
 
       <div class="composer-bar">
         <input ref="fileInputEl" type="file" accept="image/*" multiple class="hidden-file" @change="onBrowserFileChange" />
-        <button type="button" class="attach-btn" title="添加图片或文件" @click="pickAttachments">
+        <button type="button" class="attach-btn" :title="quickMode ? '添加图片' : '添加图片或文件'" @click="pickAttachments">
           <Icon name="paperclip" :size="13" />
         </button>
+        <QuickStatus
+          v-if="quickMode && variant === 'console'"
+          :provider-name="quickProviderName"
+          :model-name="quickModelName"
+          :invalid="quickInvalid"
+          :configured="quickConfigured"
+          @open="emit('openQuickSettings')"
+        />
         <StatusReadout
           v-if="variant === 'console' && !quickMode"
           variant="composer"
@@ -347,7 +365,6 @@ const canSend = computed(() => !!(props.modelValue.trim() || props.images.length
           :models="models"
           :defaults="defaults"
           :cwd-label="cwdLabel"
-          :engine="engine"
           :rpc-status="rpcStatus"
           :disabled="running"
           @update-group="emit('updateGroup', $event)"
@@ -356,7 +373,7 @@ const canSend = computed(() => !!(props.modelValue.trim() || props.images.length
         />
         <span class="spacer"></span>
         <button class="sendkey" @click="emit('toggleSendKey')" title="点击切换发送键">
-          {{ sendKeyMode === 'enter' ? 'Enter 发送' : (isMac ? 'Cmd+回车 发送' : 'Ctrl+回车 发送') }}
+          {{ keyLabel }} 发送
         </button>
         <button v-if="running && canSteer && canSend" class="send-btn" title="插话：当前工具回合结束后注入" @click="emit('send')">
           <Icon name="send" :size="14" :stroke="1.9" />

@@ -249,6 +249,13 @@ describe('preload.js 安全边界契约', () => {
     expect(bridge.readCache('models')).toEqual([{ id: 'm1' }])
   })
 
+  it('quickCancelImage 按 requestId 精确取消，未知 id 与非法会话 id 均安全返回', () => {
+    const bridge = loadPreloadWithMocks({ localRoot, tempRoot })
+    expect(bridge.quickCancelImage('not-running')).toBe(false)
+    expect(bridge.quickCancelImage()).toBe(false)
+    expect(bridge.stopSessionRpc('bad id')).toBe(false)
+  })
+
   it('normal / fallback / dev-bridge 三端 window.piBridge 接口键完全对齐', () => {
     const normal = loadPreloadWithMocks({ localRoot, tempRoot })
     const fallback = loadPreloadWithMocks({ localRoot, tempRoot, failCore: true })

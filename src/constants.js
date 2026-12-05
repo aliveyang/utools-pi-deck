@@ -14,6 +14,12 @@ export const THINKING_LABELS = {
 
 export const TARGET_LANGS = ['', '中英互译', '英文', '中文', '日文', '韩文', '法文', '德文', '西班牙文', '俄文']
 
+// 发送键提示唯一来源：placeholder、按钮、空态与设置页共用
+export function sendKeyLabel(mode, isMac) {
+  if (mode === 'enter') return 'Enter'
+  return isMac ? '⌘+Enter' : 'Ctrl+Enter'
+}
+
 export const TOOL_META = [
   { id: 'read', label: 'read', note: '读取文件内容' },
   { id: 'grep', label: 'grep', note: '按内容搜索文件' },

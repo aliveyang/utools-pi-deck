@@ -9,6 +9,7 @@ const props = defineProps({
   currentSessionId: { type: String, default: '' },
   confirmDeleteId: { type: String, default: '' },
   mode: { type: String, default: 'quick' },
+  runningSessionIds: { type: Array, default: () => [] },
 })
 const emit = defineEmits(['close', 'select', 'requestRemove', 'switchMode', 'rename'])
 
@@ -52,6 +53,13 @@ function openHistoryActive() {
   const s = filteredSessions.value[historyIndex.value]
   if (s) emit('select', s.id)
 }
+function onDrawerEnter(e) {
+  const tag = String((e.target && e.target.tagName) || '').toLowerCase()
+  if (tag === 'button') return
+  if (e.isComposing || e.keyCode === 229) return
+  e.preventDefault()
+  openHistoryActive()
+}
 
 function isFocusedSession(s) {
   const cur = filteredSessions.value[historyIndex.value]
@@ -61,7 +69,7 @@ function isFocusedSession(s) {
 
 <template>
   <div class="drawer-mask" @click.self="emit('close')">
-    <aside class="drawer" @keydown.down.prevent="moveHistory(1)" @keydown.up.prevent="moveHistory(-1)" @keydown.enter.prevent="openHistoryActive">
+    <aside class="drawer" @keydown.down.prevent="moveHistory(1)" @keydown.up.prevent="moveHistory(-1)" @keydown.enter="onDrawerEnter">
       <div class="drawer-head">
         <Icon name="search" :size="13" class="drawer-search-ico" />
         <input ref="searchEl" v-model="search" class="drawer-search" placeholder="搜索会话" />
@@ -83,7 +91,7 @@ function isFocusedSession(s) {
               v-if="renamingId === s.id" v-model="renameText" class="h-rename"
               @click.stop @keydown.enter.stop.prevent="commitRename" @keydown.esc.stop.prevent="cancelRename" @blur="commitRename"
             />
-            <span v-else class="h-title" title="双击重命名" @dblclick.stop="startRename(s)">{{ s.title }}</span>
+            <span v-if="renamingId !== s.id" class="h-title" title="双击重命名" @dblclick.stop="startRename(s)"><span v-if="runningSessionIds.includes(s.id)" class="run-dot" aria-label="运行中"></span><span class="h-name">{{ s.title }}</span></span>
             <span class="h-time">{{ relTime(s.updatedAt) }}</span>
             <button
               class="h-del" :class="{ confirming: confirmDeleteId === s.id }"
@@ -134,7 +142,10 @@ function isFocusedSession(s) {
 .h-row:hover, .h-row.focus { background: var(--surface); }
 .h-row.active { color: var(--accent); }
 .h-row:focus-visible { box-shadow: inset 0 0 0 1px var(--accent); }
-.h-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.h-title { flex: 1; min-width: 0; display: flex; align-items: center; gap: 4px; overflow: hidden; }
+.h-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.run-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--accent); flex: none; animation: run-pulse 1.1s ease-in-out infinite; }
+@keyframes run-pulse { 0%, 100% { opacity: .35 } 50% { opacity: 1 } }
 .h-rename {
   flex: 1; min-width: 0; font-size: 12.5px; color: var(--ink); background: var(--surface-2);
   border: 1px solid var(--accent); border-radius: 4px; padding: 2px 5px; outline: 0;

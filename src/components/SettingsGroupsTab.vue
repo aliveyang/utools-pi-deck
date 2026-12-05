@@ -22,6 +22,7 @@ const props = defineProps({
 const emit = defineEmits(['saveGroup', 'deleteGroup', 'refreshModels', 'editingChange', 'workspaceAuthorized'])
 
 const editing = ref(null)
+function isDirty() { return !!editing.value }
 const editOrigRiskKeys = ref(new Set())
 const editOrigToolset = ref({ mcp: 'off', ext: false })
 const editContextFiles = ref([])
@@ -248,7 +249,7 @@ function groupSummary(g) {
   return parts
 }
 
-defineExpose({ openGroupById, clearEditing })
+defineExpose({ openGroupById, clearEditing, isDirty })
 </script>
 
 <template>

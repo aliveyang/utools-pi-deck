@@ -9,6 +9,7 @@ const props = defineProps({
   currentRunning: { type: Boolean, default: false },
   queuePosition: { type: Number, default: 0 },
   compacting: { type: Boolean, default: false },
+  cloning: { type: Boolean, default: false },
   canFork: { type: Boolean, default: false },
   approvalCount: { type: Number, default: 0 },
   subagentCount: { type: Number, default: 0 },
@@ -44,12 +45,12 @@ function fmtTokens(n) {
       <span class="wb-ctx-track"><span class="wb-ctx-fill" :class="{ hot: pct() >= 80 }" :style="{ width: pct() + '%' }"></span></span>
       <span class="wb-ctx-label">上下文 {{ pct() }}%</span>
     </span>
-    <button v-if="context" class="wb-btn" :disabled="currentRunning || compacting" @click="emit('compact')">
+    <button v-if="context" class="wb-btn" :disabled="currentRunning || compacting || !caps.ok" @click="emit('compact')">
       {{ compacting ? '压缩中…' : '压缩上下文' }}
     </button>
     <template v-if="canFork">
       <button class="wb-btn" :disabled="currentRunning || !caps.ok" @click="emit('fork')">分叉</button>
-      <button class="wb-btn" :disabled="currentRunning || !caps.ok" @click="emit('clone')">复制会话</button>
+      <button class="wb-btn" :disabled="currentRunning || !caps.ok || cloning" @click="emit('clone')">{{ cloning ? '复制中…' : '复制会话' }}</button>
     </template>
     <span v-if="queuePosition" class="wb-queued">排队中 #{{ queuePosition }}</span>
     <span class="spacer"></span>

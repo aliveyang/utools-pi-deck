@@ -31,8 +31,14 @@ const pendingDetail = computed(() => {
   return lines
 })
 const editingName = ref('')
+function isDirty() { return showForm.value && formSnapshot() !== formBaseline.value }
 const editingLocal = ref(false)
 const form = ref({ name: '', transport: 'stdio', command: '', args: '', url: '', description: '', local: false })
+const formBaseline = ref('')
+function formSnapshot() {
+  const f = form.value
+  return JSON.stringify([f.name, f.transport, f.command, f.args, f.url, f.description, editingLocal.value])
+}
 
 const cwd = computed(() => props.defaultCwd || '')
 
@@ -93,12 +99,14 @@ function editServer(s) {
     description: (s && s.description) || '',
     local: !!(s && s.scope === 'project'),
   }
+  formBaseline.value = formSnapshot()
 }
 function addNew() {
   editingName.value = ''
   editingLocal.value = false
   showForm.value = true
   form.value = { name: '', transport: 'stdio', command: '', args: '', url: '', description: '', local: false }
+  formBaseline.value = formSnapshot()
 }
 
 function save() {
@@ -187,6 +195,7 @@ async function testServer(s) {
 }
 
 onMounted(load)
+defineExpose({ isDirty })
 </script>
 
 <template>

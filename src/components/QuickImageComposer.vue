@@ -2,6 +2,7 @@
 // 生图输入区：提示词、尺寸、数量、生成/取消
 import { computed } from 'vue'
 import Icon from './Icon.vue'
+import { sendKeyLabel } from '../constants.js'
 
 const props = defineProps({
   variant: { type: String, default: 'classic' },
@@ -25,11 +26,11 @@ const sizes = [
 ]
 const counts = [1, 2, 3, 4]
 const canSend = computed(() => !!props.modelValue.trim())
-const keyHint = computed(() => (props.sendKeyMode === 'enter' ? 'Enter' : (props.isMac ? 'Cmd+Enter' : 'Ctrl+Enter')))
+const keyHint = computed(() => sendKeyLabel(props.sendKeyMode, props.isMac))
 const placeholderText = computed(() => `描述你想生成的画面，${keyHint.value} 生成`)
 
 function onKeydown(e) {
-  if (props.running || e.isComposing || e.keyCode === 229) return
+  if (props.running || !props.configured || e.isComposing || e.keyCode === 229) return
   const isCtrl = e.ctrlKey || e.metaKey
   if (props.sendKeyMode === 'enter') {
     if (e.key === 'Enter' && !e.shiftKey && !isCtrl) { e.preventDefault(); emit('send') }
@@ -56,7 +57,7 @@ function onKeydown(e) {
         />
       </div>
       <div class="img-bar">
-        <span class="img-meta" :title="providerName || ''">{{ providerName || '未选供应商' }} · {{ modelName || '未填生图模型' }}</span>
+        <span v-if="variant === 'console'" class="img-meta" :title="providerName || ''">{{ providerName || '未选供应商' }} · {{ modelName || '未填生图模型' }}</span>
         <span class="spacer"></span>
         <label class="img-select">
           尺寸

@@ -35,6 +35,12 @@ describe('会话 CRUD 与索引', () => {
     expect(listSessions('chat').find(e => e.id === s.id)).toBeUndefined()
   })
 
+  it('updateSession 可持久化会话覆盖项', () => {
+    const s = createSession('g1', { model: 'm1' })
+    updateSession(s.id, { overrides: { model: 'm2', skills: 'off', mcp: 'all' } })
+    expect(getSession(s.id).overrides).toEqual({ model: 'm2', skills: 'off', mcp: 'all' })
+  })
+
   it('listSessions 按分组过滤并按 updatedAt 倒序', () => {
     const a = createSession('g1', {})
     const b = createSession('g2', {})

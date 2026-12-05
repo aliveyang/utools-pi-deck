@@ -95,12 +95,12 @@ function fmtTokens(n) {
               <div class="wd-file-head">
                 <code>{{ f.path }}</code>
                 <span class="wd-sub">+{{ f.additions }} −{{ f.deletions }}</span>
-                <button class="mini-btn" @click="emit('rollbackFile', { msg: changeMsg, path: f.path })">回滚</button>
+                <button class="mini-btn" :disabled="sessionRunning" @click="emit('rollbackFile', { msg: changeMsg, path: f.path })">回滚</button>
               </div>
               <pre v-if="f.patch" class="wd-patch">{{ f.patch }}</pre>
               <div v-else-if="f.binary" class="wd-sub">二进制文件，未展示 diff</div>
             </div>
-            <button class="mini-btn" @click="emit('rollbackRound', changeMsg)">回滚本轮</button>
+            <button class="mini-btn" :disabled="sessionRunning" @click="emit('rollbackRound', changeMsg)">回滚本轮</button>
           </div>
           <div v-else class="wd-empty">本轮暂无文件变更（仅 Git 仓库提供回滚）</div>
         </template>
@@ -116,6 +116,9 @@ function fmtTokens(n) {
         <template v-else>
           <div v-for="a in approvals" :key="a.id" class="wd-approval">
             <div class="wd-approval-title">{{ a.title }}</div>
+            <div v-if="a.sessionTitle || a.cwd" class="wd-approval-meta">
+              {{ a.sessionTitle || '会话' }}<span v-if="a.cwd"> · {{ a.cwd }}</span>
+            </div>
             <div class="wd-approval-actions">
               <button
                 v-for="opt in a.options" :key="opt" class="mini-btn"
@@ -163,6 +166,7 @@ function fmtTokens(n) {
 .wd-patch { margin: 6px 0 0; max-height: 220px; overflow: auto; font-size: 10px; line-height: 1.5; white-space: pre; color: var(--ink-2); background: var(--surface); padding: 6px; border-radius: 5px; }
 .wd-approval { border: 1px solid var(--danger); background: var(--danger-soft); border-radius: 7px; padding: 8px; }
 .wd-approval-title { font-size: 11px; color: var(--ink); line-height: 1.5; word-break: break-word; }
+.wd-approval-meta { font-size: 10px; color: var(--ink-3); margin-top: 2px; word-break: break-all; }
 .wd-approval-actions { display: flex; gap: 5px; margin-top: 6px; flex-wrap: wrap; }
 .mini-btn.danger { color: var(--ink-2); border-color: var(--line-2); }
 @media (max-width: 760px) {

@@ -1,8 +1,8 @@
 <script setup>
-// 设置 -> 对话默认（界面布局、响应模式、默认工作目录、发送快捷键、清空对话）
+// 设置 -> 对话默认（界面布局、默认工作目录、发送快捷键、清空对话）
 import { computed, ref, onMounted } from 'vue'
 import { useConfirm } from '../composables/useConfirm.js'
-import { fmtSize } from '../constants.js'
+import { fmtSize, sendKeyLabel } from '../constants.js'
 import Icon from './Icon.vue'
 
 const props = defineProps({
@@ -72,7 +72,7 @@ const usageRoot = computed(() => (usage.value && usage.value.root) || '')
     <div class="field-label">发送快捷键</div>
     <div class="engine-row">
       <button class="choice" :class="{ on: sendKeyMode === 'enter' }" @click="emit('setSendKeyMode', 'enter')">Enter 发送</button>
-      <button class="choice" :class="{ on: sendKeyMode === 'ctrl' }" @click="emit('setSendKeyMode', 'ctrl')">{{ isMac ? 'Cmd' : 'Ctrl' }}+回车 发送</button>
+      <button class="choice" :class="{ on: sendKeyMode === 'ctrl' }" @click="emit('setSendKeyMode', 'ctrl')">{{ sendKeyLabel('ctrl', isMac) }} 发送</button>
     </div>
 
     <div class="field-label">通知</div>

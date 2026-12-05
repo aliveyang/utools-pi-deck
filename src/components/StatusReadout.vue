@@ -10,7 +10,6 @@ const props = defineProps({
   models: { type: Array, default: () => [] },
   defaults: { type: Object, default: () => ({}) },
   cwdLabel: { type: String, default: '~' },
-  engine: { type: String, default: 'json' },
   rpcStatus: { type: String, default: '' },
   disabled: { type: Boolean, default: false },
 })
@@ -18,10 +17,10 @@ const props = defineProps({
 const emit = defineEmits(['update-group', 'pick-cwd', 'open-group-settings'])
 
 const rpcTitle = computed(() => {
-  if (props.rpcStatus === 'ready') return '极速模式已就绪'
-  if (props.rpcStatus === 'warming') return '极速模式预热中…'
-  if (props.rpcStatus === 'failed') return '极速模式预热失败，将自动使用标准模式'
-  return '极速模式待预热'
+  if (props.rpcStatus === 'ready') return '工作台常驻进程已就绪'
+  if (props.rpcStatus === 'warming') return '工作台常驻进程预热中…'
+  if (props.rpcStatus === 'failed') return '工作台常驻进程预热失败，将回退逐次启动'
+  return '工作台常驻进程待预热'
 })
 
 const permLabel = computed(() => PRESET_LABEL[presetOf(props.group && props.group.tool)] || '自定义')
@@ -88,7 +87,7 @@ function onSelect(field, e) {
       :title="`工作目录：${cwdLabel}（点击快速切换）`" @click="emit('pick-cwd')"
     >{{ cwdLabel }}</button>
     <span
-      v-if="engine === 'rpc'"
+      v-if="rpcStatus"
       class="ro-rpc-dot"
       :class="rpcStatus || 'idle'"
       :title="rpcTitle"

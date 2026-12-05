@@ -9,6 +9,7 @@ import SettingsModelTab from './SettingsModelTab.vue'
 import SettingsMcpTab from './SettingsMcpTab.vue'
 import SettingsSkillsTab from './SettingsSkillsTab.vue'
 import SettingsAuditTab from './SettingsAuditTab.vue'
+import { useConfirm } from '../composables/useConfirm.js'
 
 defineProps({
   groups: { type: Array, default: () => [] },
@@ -52,6 +53,30 @@ const editingGroup = ref(null)
 const quickEditing = ref(null)
 const groupsTabEl = ref(null)
 const quickTabEl = ref(null)
+const modelTabEl = ref(null)
+const mcpTabEl = ref(null)
+const { confirm: confirmDiscard, reset: resetDiscard } = useConfirm(4000)
+
+function isAnyDirty() {
+  if (editingWorkbench.value || editingQuick.value) return true
+  const checks = [quickTabEl, groupsTabEl, modelTabEl, mcpTabEl]
+  return checks.some(r => r.value && typeof r.value.isDirty === 'function' && r.value.isDirty())
+}
+function requestClose() {
+  if (isAnyDirty()) {
+    if (!confirmDiscard('discard')) { emit('notify', '有未保存修改，再按一次关闭'); return }
+    emit('notify', '已放弃未保存修改')
+  }
+  resetDiscard()
+  emit('close')
+}
+function requestBack() {
+  if (isAnyDirty()) {
+    if (!confirmDiscard('discard')) { emit('notify', '有未保存修改，再按一次返回'); return }
+    resetDiscard()
+  }
+  backFromEditing()
+}
 
 const editingWorkbench = computed(() =>
   settingsTab.value === 'workbench' && workbenchTab.value === 'groups' && !!editingGroup.value)
@@ -64,9 +89,21 @@ const headerTitle = computed(() => {
 })
 
 function switchTab(id) {
+  if (isAnyDirty()) {
+    if (!confirmDiscard('discard')) { emit('notify', '有未保存修改，再点一次切换'); return }
+    resetDiscard()
+  }
   settingsTab.value = id
   editingGroup.value = null
   quickEditing.value = null
+}
+
+function switchWorkbenchTab(id) {
+  if (isAnyDirty()) {
+    if (!confirmDiscard('discard')) { emit('notify', '有未保存修改，再点一次切换'); return }
+    resetDiscard()
+  }
+  workbenchTab.value = id
 }
 
 function backFromEditing() {
@@ -75,6 +112,7 @@ function backFromEditing() {
 }
 
 function openTab(id, opts) {
+  resetDiscard()
   // 若当前正好停在某个编辑页，先让子组件退回列表，避免标题/标签页与主体不一致
   if (groupsTabEl.value) groupsTabEl.value.clearEditing()
   if (quickTabEl.value) quickTabEl.value.clearEditing()
@@ -93,12 +131,25 @@ function openTab(id, opts) {
     }
     return
   }
-  if (id === 'audit') { settingsTab.value = 'general'; return }
-  if (id === 'quick' || id === 'general' || id === 'workbench') { settingsTab.value = id; return }
+  if (id === 'quick') {
+    settingsTab.value = 'quick'
+    if (opts && opts.editQuickGroupId) {
+      nextTick(() => { quickTabEl.value && quickTabEl.value.openGroupById(opts.editQuickGroupId) })
+    }
+    return
+  }
+  if (id === 'general' || id === 'workbench') { settingsTab.value = id; return }
   settingsTab.value = 'general'
 }
 
 function handleEsc() {
+  if (isAnyDirty()) {
+    if (!confirmDiscard('discard')) { emit('notify', '有未保存修改，再按一次 Esc'); return true }
+    resetDiscard()
+    if (editingWorkbench.value || editingQuick.value) { backFromEditing(); return true }
+    emit('close')
+    return true
+  }
   if (editingWorkbench.value || editingQuick.value) {
     backFromEditing()
     return true
@@ -110,17 +161,17 @@ defineExpose({ handleEsc, openTab })
 </script>
 
 <template>
-  <div class="modal-mask" @click.self="emit('close')">
+  <div class="modal-mask" @click.self="requestClose">
     <div class="modal" :class="{ wide: settingsTab === 'workbench' && workbenchTab === 'groups' && !editingGroup }">
       <div class="modal-head">
         <button
           v-if="editingAny"
           class="back-btn" title="返回设置列表"
-          @click="backFromEditing"
+          @click="requestBack"
         ><Icon name="back" :size="13" /></button>
         <strong>{{ headerTitle }}</strong>
         <span class="spacer"></span>
-        <button class="icon-btn" @click="emit('close')" title="关闭"><Icon name="close" :size="13" /></button>
+        <button class="icon-btn" @click="requestClose" title="关闭"><Icon name="close" :size="13" /></button>
       </div>
 
       <div v-if="!editingAny" class="tabs">
@@ -133,7 +184,7 @@ defineExpose({ handleEsc, openTab })
       <div v-if="settingsTab === 'workbench' && !editingWorkbench" class="subtabs">
         <button
           v-for="t in WORKBENCH_TABS" :key="t.id" class="subtab"
-          :class="{ active: workbenchTab === t.id }" @click="workbenchTab = t.id"
+          :class="{ active: workbenchTab === t.id }" @click="switchWorkbenchTab(t.id)"
         >{{ t.label }}</button>
       </div>
 
@@ -200,12 +251,14 @@ defineExpose({ handleEsc, openTab })
 
       <SettingsMcpTab
         v-else-if="settingsTab === 'workbench' && workbenchTab === 'mcp'"
+        ref="mcpTabEl"
         :default-cwd="defaultCwd"
         @notify="emit('notify', $event)"
       />
 
       <SettingsModelTab
         v-else
+        ref="modelTabEl"
         :env-info="envInfo"
         @config-saved="emit('configSaved')"
         @notify="emit('notify', $event)"

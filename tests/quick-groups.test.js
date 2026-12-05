@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach } from 'vitest'
-import { loadQuickGroups, saveQuickGroups, normalizeQuickGroup, newQuickGroup } from '../src/quick/groups.js'
+import { loadQuickGroups, saveQuickGroups, normalizeQuickGroup, newQuickGroup, resolveQuickModel } from '../src/quick/groups.js'
 
 describe('quick/groups.js 快速分组的增删与规范化', () => {
   beforeEach(() => { localStorage.clear() })
@@ -34,5 +34,15 @@ describe('quick/groups.js 快速分组的增删与规范化', () => {
     expect(g.name).toHaveLength(30)
     expect(g.n).toBe(4)
     expect(g.size).toBe('1024x1024')
+  })
+
+  it('模型解析：分组优先、供应商回落、生图单独字段', () => {
+    const provider = { model: 'provider-chat', imageModel: 'provider-image' }
+    expect(resolveQuickModel({ kind: 'chat', model: 'group-chat' }, provider)).toBe('group-chat')
+    expect(resolveQuickModel({ kind: 'chat', model: '' }, provider)).toBe('provider-chat')
+    expect(resolveQuickModel({ kind: 'translate', model: '  ' }, provider)).toBe('provider-chat')
+    expect(resolveQuickModel({ kind: 'image', imageModel: 'group-image' }, provider)).toBe('group-image')
+    expect(resolveQuickModel({ kind: 'image', model: 'group-chat' }, provider)).toBe('provider-image')
+    expect(resolveQuickModel(null, null)).toBe('')
   })
 })

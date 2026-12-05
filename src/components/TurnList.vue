@@ -17,7 +17,7 @@ defineProps({
   error: { type: String, default: '' },
   emptyDesc: { type: String, default: '' },
   chips: { type: Array, default: () => [] },
-  sendKeyChip: { type: String, default: 'Ctrl+↵' },
+  sendKeyChip: { type: String, default: 'Ctrl+Enter' },
   onboardingState: { type: String, default: '' }, // '' | 'need-node' | 'need-pi' | 'need-model'
   envInfo: { type: Object, default: null },
   quickMode: { type: Boolean, default: false },

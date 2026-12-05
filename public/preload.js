@@ -260,7 +260,7 @@ function boot() {
     _quickApiInstance = mod.createQuickApi()
     return _quickApiInstance
   }
-  let _quickImageControl = null
+  const _quickImageControls = new Map()
 
   // 工作台本地会话存储（全文与索引只在本机插件数据目录，不同步）
   let _wbStoreInstance = null
@@ -1333,8 +1333,9 @@ function boot() {
       if (r.error) return { ok: false, error: r.error }
       const api = getQuickApi()
       if (!api) return { ok: false, error: '快速模式 API 模块加载失败' }
+      const requestId = typeof o.requestId === 'string' && /^[A-Za-z0-9_-]{1,80}$/.test(o.requestId) ? o.requestId : ''
       const control = {}
-      _quickImageControl = control
+      if (requestId) _quickImageControls.set(requestId, control)
       try {
         const result = await api.generateImage(r.provider, {
           model: o.model || r.provider.imageModel,
@@ -1353,16 +1354,16 @@ function boot() {
             return { ok: false, error: String((e && e.message) || e) }
           }
         }
-        return { ok: true, images }
+        return { ok: true, images, requestId }
       } finally {
-        if (_quickImageControl === control) _quickImageControl = null
+        if (requestId && _quickImageControls.get(requestId) === control) _quickImageControls.delete(requestId)
       }
     },
-    quickCancelImage: () => {
-      const c = _quickImageControl
+    quickCancelImage: requestId => {
+      const id = String(requestId || '')
+      const c = id ? _quickImageControls.get(id) : null
       if (c && c.cancel) {
-        try { c.cancel() } catch (_) {}
-        return true
+        try { c.cancel(); return true } catch (_) { return false }
       }
       return false
     },

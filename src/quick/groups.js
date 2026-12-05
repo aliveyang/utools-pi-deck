@@ -46,6 +46,15 @@ export function normalizeQuickGroup(g) {
   }
 }
 
+// 快速模型唯一解析入口：显示、请求、会话记录与设置摘要共用
+export function resolveQuickModel(group, provider) {
+  const g = group || {}
+  const p = provider || {}
+  const own = String((g.kind === 'image' ? g.imageModel : g.model) || '').trim()
+  const fallback = String((g.kind === 'image' ? p.imageModel : p.model) || '').trim()
+  return own || fallback
+}
+
 export function loadQuickGroups() {
   const saved = read(KEY, null)
   if (Array.isArray(saved) && saved.length) {

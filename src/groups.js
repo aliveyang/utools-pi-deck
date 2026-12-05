@@ -66,7 +66,7 @@ const TRANSLATE_PROMPT = [
 
 export const DEFAULT_GROUPS = [
   {
-    id: 'chat', kind: 'chat', name: '快速对话',
+    id: 'chat', kind: 'chat', name: '对话',
     prompt: '', model: '', thinking: '', cwd: '', targetLang: '',
     tool: makeTool('text'),
   },

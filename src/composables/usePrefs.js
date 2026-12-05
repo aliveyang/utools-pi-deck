@@ -1,6 +1,9 @@
 // 用户偏好：默认工作目录、发送键、界面布局
 import { ref } from 'vue'
 import { loadPrefsBundle, savePrefsPatch } from '../storage.js'
+import { sendKeyLabel } from '../constants.js'
+
+const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform || '')
 
 export function usePrefs({ showToast, onCwdChange, initialPrefs }) {
   const basePrefs = initialPrefs || loadPrefsBundle().prefs
@@ -28,7 +31,7 @@ export function usePrefs({ showToast, onCwdChange, initialPrefs }) {
   function setSendKeyMode(mode) {
     sendKeyMode.value = mode
     savePrefsPatch({ sendKey: mode })
-    showToast(mode === 'enter' ? '改为 Enter 发送（Shift+Enter 换行）' : '改为 Ctrl/Cmd+Enter 发送')
+    showToast(mode === 'enter' ? '改为 Enter 发送（Shift+Enter 换行）' : `改为 ${sendKeyLabel('ctrl', isMac)} 发送`)
   }
 
   // 纯字符串拼接计算展示用目录：不在首帧渲染期触发同步 fs.existsSync / fs.statSync

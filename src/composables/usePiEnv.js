@@ -255,24 +255,6 @@ export function usePiEnv({ getCwd, showToast, copyText, getLean }) {
       })
   }
 
-  function setEngine(val) {
-    if (!window.piBridge || !window.piBridge.setConfig) return showToast('当前环境不支持切换引擎')
-    engine.value = val
-    window.piBridge.setConfig({ engine: val })
-    if (val === 'rpc') {
-      rpcStatus.value = 'warming'
-      if (window.piBridge.prewarmRpc) {
-        prewarmActive().then(ok => {
-          showToast(ok ? '已开启极速模式并完成预热' : '极速预热失败，将自动使用标准模式')
-        })
-      }
-    } else {
-      if (window.piBridge.stopRpc) window.piBridge.stopRpc()
-      rpcStatus.value = ''
-      showToast('已切换为标准模式')
-    }
-  }
-
   function openPath(p) {
     if (!p) return
     if (!window.piBridge || !window.piBridge.openPath || !window.piBridge.openPath(p)) {
@@ -299,7 +281,6 @@ export function usePiEnv({ getCwd, showToast, copyText, getLean }) {
   return {
     models, skills, piStatus, engine, rpcStatus, defaults, envInfo, showEnvHelp,
     hydrateFromCacheAsync, loadDefaults, loadModelsAsync, refreshModels, loadSkillsAsync,
-    loadEnvAsync, recheckEnv, installPi, prewarmActive, setEngine, openPath, openExternal,
-    getLastSkillsCwd: () => lastSkillsCwd,
+    loadEnvAsync, recheckEnv, installPi, prewarmActive, openPath, openExternal,
   }
 }

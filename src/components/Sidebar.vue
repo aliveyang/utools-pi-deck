@@ -1,6 +1,6 @@
 <script setup>
 // 经典布局：左侧栏（新建对话、分组切换、本地搜索历史、底部入口）
-import { ref, toRef } from 'vue'
+import { toRef } from 'vue'
 import { relTime } from '../sessions.js'
 import { useSessionFilter } from '../composables/useSessionFilter.js'
 import Icon from './Icon.vue'
@@ -13,16 +13,12 @@ const props = defineProps({
   currentSessionId: { type: String, default: '' },
   confirmDeleteId: { type: String, default: '' },
   mode: { type: String, default: 'quick' },
+  runningGroupIds: { type: Array, default: () => [] },
+  runningSessionIds: { type: Array, default: () => [] },
 })
-const emit = defineEmits(['newChat', 'selectGroup', 'loadSession', 'requestDeleteSession', 'exportCurrent', 'openSettings', 'switchLayout', 'switchMode'])
+const emit = defineEmits(['newChat', 'selectGroup', 'loadSession', 'requestDeleteSession', 'exportCurrent', 'openSettings', 'switchLayout', 'switchMode', 'openHistory'])
 
-const searchEl = ref(null)
 const { search, filteredSessions } = useSessionFilter(toRef(props, 'sessions'))
-
-function focusSearch() {
-  searchEl.value && searchEl.value.focus()
-}
-defineExpose({ focusSearch })
 </script>
 
 <template>
@@ -39,17 +35,22 @@ defineExpose({ focusSearch })
       <button
         v-for="g in groups" :key="g.id" class="side-group"
         :class="{ active: g.id === activeId }" @click="emit('selectGroup', g.id)"
-      >{{ g.name }}</button>
+      >
+        <span v-if="runningGroupIds.includes(g.id)" class="run-dot" aria-label="运行中"></span>{{ g.name }}
+      </button>
     </div>
 
     <div class="side-section history-section">
       <div class="side-label row">
         <span>最近对话</span>
-        <button class="export-btn" title="导出当前会话" @click="emit('exportCurrent')"><Icon name="download" :size="12" /></button>
+        <span class="side-label-actions">
+          <button class="export-btn" title="全部历史" @click="emit('openHistory')"><Icon name="history" :size="12" /></button>
+          <button class="export-btn" title="导出当前会话" @click="emit('exportCurrent')"><Icon name="download" :size="12" /></button>
+        </span>
       </div>
       <label class="search-wrap">
         <Icon name="search" :size="12" class="search-ico" />
-        <input ref="searchEl" v-model="search" class="session-search" placeholder="搜索会话" />
+        <input v-model="search" class="session-search" placeholder="搜索会话" />
       </label>
       <div
         v-for="s in filteredSessions" :key="s.id" class="history-item"
@@ -58,7 +59,7 @@ defineExpose({ focusSearch })
         <span
           class="history-title" role="button" tabindex="0"
           @click="emit('loadSession', s.id)" @keydown.enter.prevent="emit('loadSession', s.id)"
-        >{{ s.title }}</span>
+        ><span v-if="runningSessionIds.includes(s.id)" class="run-dot" aria-label="运行中"></span><span class="h-name">{{ s.title }}</span></span>
         <span class="history-time">{{ relTime(s.updatedAt) }}</span>
         <button
           class="history-del" :class="{ confirming: confirmDeleteId === s.id }"
@@ -101,6 +102,10 @@ defineExpose({ focusSearch })
 .side-section { display: flex; flex-direction: column; gap: 2px; }
 .side-label { font-size: 10.5px; color: var(--ink-3); padding: 0 4px 5px; }
 .side-label.row { display: flex; align-items: center; justify-content: space-between; }
+.side-label-actions { display: inline-flex; align-items: center; gap: 1px; }
+.side-group { display: flex; align-items: center; gap: 6px; }
+.run-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--accent); flex: none; animation: run-pulse 1.1s ease-in-out infinite; }
+@keyframes run-pulse { 0%, 100% { opacity: .35 } 50% { opacity: 1 } }
 .side-group {
   position: relative; text-align: left; padding: 6px 10px; border-radius: var(--r-sm);
   font-size: 12px; color: var(--ink-2); transition: background .14s var(--ease), color .14s var(--ease);
@@ -129,7 +134,8 @@ defineExpose({ focusSearch })
 }
 .history-item:hover { background: var(--surface-2); color: var(--ink); }
 .history-item.active { background: var(--raised); color: var(--accent); font-weight: 500; }
-.history-title { flex: 1; min-width: 0; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; outline: 0; }
+.history-title { flex: 1; min-width: 0; cursor: pointer; display: flex; align-items: center; gap: 4px; overflow: hidden; outline: 0; }
+.h-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .history-time { font-size: 10px; color: var(--ink-3); flex: none; }
 .history-item:hover .history-time { display: none; }
 .history-del {

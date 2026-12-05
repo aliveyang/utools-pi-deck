@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import {
   isRiskyTool, hasExecRisk, riskKeysOf, activeRiskSummary,
-  editRiskReasons, hasAdvancedOptions, toolSummary, fmtSize,
+  editRiskReasons, hasAdvancedOptions, toolSummary, fmtSize, sendKeyLabel,
 } from '../src/constants.js'
 
 describe('constants 共享纯函数', () => {
@@ -27,5 +27,12 @@ describe('constants 共享纯函数', () => {
     expect(toolSummary({ list: ['read'], mcp: 'off', skills: 'off' })).toBe('read · MCP 关 · 技能关')
     expect(fmtSize(512)).toBe('512B')
     expect(fmtSize(2048)).toBe('2.0KB')
+  })
+
+  it('sendKeyLabel 统一 Enter / Ctrl+Enter / ⌘+Enter', () => {
+    expect(sendKeyLabel('enter', false)).toBe('Enter')
+    expect(sendKeyLabel('enter', true)).toBe('Enter')
+    expect(sendKeyLabel('ctrl', false)).toBe('Ctrl+Enter')
+    expect(sendKeyLabel('ctrl', true)).toBe('⌘+Enter')
   })
 })

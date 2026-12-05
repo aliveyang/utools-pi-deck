@@ -5,6 +5,7 @@ import { THINKING_LEVELS, THINKING_LABELS } from '../constants.js'
 
 const props = defineProps({
   session: { type: Object, default: null },
+  group: { type: Object, default: null },
   models: { type: Array, default: () => [] },
   defaults: { type: Object, default: () => ({}) },
   disabled: { type: Boolean, default: false },
@@ -13,6 +14,15 @@ const emit = defineEmits(['change'])
 
 const ov = computed(() => (props.session && props.session.overrides) || {})
 const levels = THINKING_LEVELS.filter(Boolean)
+const groupModel = computed(() => {
+  const raw = (props.group && props.group.model) ||
+    (props.defaults && (props.defaults.modelName || props.defaults.modelId)) || ''
+  return raw ? String(raw).split('·')[0].trim() : ''
+})
+const groupThink = computed(() => {
+  const lv = (props.group && props.group.thinking) || (props.defaults && props.defaults.thinkingLevel) || ''
+  return lv ? (THINKING_LABELS[lv] || lv) : ''
+})
 
 function set(key, value) {
   emit('change', { [key]: value === '' ? null : value })
@@ -23,12 +33,12 @@ function set(key, value) {
   <div class="sc-bar">
     <span class="sc-label">本会话</span>
     <select class="sc-select" :value="ov.model || ''" :disabled="disabled" title="按会话覆盖模型" @change="set('model', $event.target.value)">
-      <option value="">{{ defaults.modelName ? '模型跟随分组（' + defaults.modelName.split('·')[0].trim() + '）' : '模型跟随分组' }}</option>
+      <option value="">{{ groupModel ? '模型跟随分组（' + groupModel + '）' : '模型跟随分组' }}</option>
       <option v-if="ov.model && !models.some(m => m.display === ov.model)" :value="ov.model">{{ ov.model }}</option>
       <option v-for="m in models" :key="m.display" :value="m.display">{{ m.display }}</option>
     </select>
     <select class="sc-select" :value="ov.thinking || ''" :disabled="disabled" title="按会话覆盖思考强度" @change="set('thinking', $event.target.value)">
-      <option value="">思考跟随分组</option>
+      <option value="">{{ groupThink ? '思考跟随分组（' + groupThink + '）' : '思考跟随分组' }}</option>
       <option v-for="lv in levels" :key="lv" :value="lv">{{ THINKING_LABELS[lv] || lv }}</option>
     </select>
     <select class="sc-select" :value="ov.skills || ''" :disabled="disabled" title="按会话启用/停用技能" @change="set('skills', $event.target.value)">

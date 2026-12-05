@@ -15,6 +15,15 @@ const cfgProvider = ref('')
 const cfgCustomId = ref('')
 const cfgCustomName = ref('')
 const cfgKey = ref('')
+const cfgBaseline = ref('')
+function cfgSnapshot() {
+  return JSON.stringify([
+    cfgProvider.value, cfgCustomId.value, cfgCustomName.value, cfgKey.value,
+    cfgBaseUrl.value, cfgApi.value, cfgModelId.value, cfgThinking.value,
+  ])
+}
+function markCfgClean() { cfgBaseline.value = cfgSnapshot() }
+function isDirty() { return cfgBaseline.value ? cfgSnapshot() !== cfgBaseline.value : !!cfgKey.value }
 const cfgBaseUrl = ref('')
 const cfgApi = ref('openai-completions')
 const cfgModelId = ref('')
@@ -101,6 +110,7 @@ function loadCfg() {
     }
     syncProviderFields()
     loadCfgModels()
+    markCfgClean()
   } catch (e) {
     cfg.value = { ok: false, error: String(e.message || e) }
   }
@@ -131,9 +141,11 @@ async function loadCfgModels(force = false) {
     if (!cfgModelId.value && !cfgIsCustomTemplate.value && mergedModels.value.length) {
       cfgModelId.value = mergedModels.value[0]
     }
+    markCfgClean()
   } catch (_) {
     const currentId = cfgIsCustomTemplate.value ? cfgCustomId.value.trim() : cfgProvider.value
     if (requestedId === currentId) cfgModels.value = []
+    markCfgClean()
   }
 }
 
@@ -180,6 +192,7 @@ async function saveCfg() {
     cfgKey.value = ''
     cfg.value = r.state || window.piBridge.configState()
     if (cfgIsCustomTemplate.value) cfgProvider.value = targetProvider
+    markCfgClean()
     cfgMsg.value = `已保存，默认模型：${targetProvider} / ${modelId}`
     if (r.warnings && r.warnings.length) cfgMsg.value += `（提示：${r.warnings.join('；')}）`
     emit('configSaved')
@@ -263,6 +276,7 @@ function resetExec(kind) {
 }
 
 onMounted(loadCfg)
+defineExpose({ isDirty })
 </script>
 
 <template>

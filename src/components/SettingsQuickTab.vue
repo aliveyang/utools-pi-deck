@@ -3,7 +3,7 @@
 import { ref, computed, onMounted } from 'vue'
 import Icon from './Icon.vue'
 import { useConfirm } from '../composables/useConfirm.js'
-import { normalizeQuickGroup, newQuickGroup } from '../quick/groups.js'
+import { normalizeQuickGroup, newQuickGroup, resolveQuickModel } from '../quick/groups.js'
 import { TARGET_LANGS } from '../constants.js'
 
 const props = defineProps({
@@ -27,6 +27,8 @@ const testing = ref('')
 const modelsLoading = ref('')
 const modelOptions = ref([])
 const editingGroup = ref(null)
+const formBaseline = ref('')
+function providerSnapshot() { return JSON.stringify(form.value) }
 
 function startEdit(p) {
   editingId.value = p.id
@@ -35,6 +37,7 @@ function startEdit(p) {
     model: p.model || '', imageModel: p.imageModel || '', vision: !!p.vision,
   }
   modelOptions.value = []
+  formBaseline.value = providerSnapshot()
 }
 function cancelEdit() { editingId.value = '' }
 
@@ -66,6 +69,7 @@ function addCustom() {
   editingId.value = '__new__'
   form.value = { name: '自定义端点', baseUrl: '', apiKey: '', model: '', imageModel: '', vision: false }
   modelOptions.value = []
+  formBaseline.value = providerSnapshot()
 }
 function saveNew() {
   const input = {
@@ -175,9 +179,7 @@ function groupSummary(g) {
   if (!g.providerId) parts.push('默认供应商')
   else if (!p) parts.push('供应商已失效')
   else parts.push(p.name + (p.configured ? '' : '（未配置）'))
-  const model = g.kind === 'image'
-    ? (g.imageModel || (p && p.imageModel) || '')
-    : (g.model || (p && p.model) || '')
+  const model = resolveQuickModel(g, p)
   if (model) parts.push(String(model).split('/').pop())
   if (g.kind === 'translate' && g.targetLang) parts.push(g.targetLang)
   if (g.kind === 'image' && g.size) parts.push(g.size.replace('x', '×'))
@@ -207,6 +209,7 @@ function addGroup() {
 function clearEditing() {
   reset()
   editingGroup.value = null
+  editingId.value = ''
   emit('editing-change', null)
 }
 function setGroupKind(kind) {
@@ -255,7 +258,15 @@ async function importFromPi() {
   emit('notify', `已导入 ${imported} 个供应商（Key 需在快速设置中重新填写）`)
 }
 
-defineExpose({ clearEditing })
+function openGroupById(id) {
+  const g = groups.value.find(x => x.id === id)
+  if (g) editGroup(g)
+}
+function isDirty() {
+  return !!editingGroup.value || (!!editingId.value && providerSnapshot() !== formBaseline.value)
+}
+
+defineExpose({ clearEditing, openGroupById, isDirty })
 </script>
 
 <template>

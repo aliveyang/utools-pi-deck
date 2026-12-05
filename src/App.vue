@@ -2,12 +2,13 @@
 import { ref, reactive, computed, onMounted, onUnmounted, nextTick, watch } from 'vue'
 import { loadGroups, saveGroups, saveActiveId, loadDrafts, saveDrafts, TOOL_PRESETS } from './groups.js'
 import { readCacheMetaAsync, readLocalAsync, writeCache, loadPrefsBundle, savePrefsBundle, savePrefsPatch } from './storage.js'
-import { isRiskyTool, activeRiskSummary, toolSummary } from './constants.js'
-import { loadQuickGroups, saveQuickGroups, normalizeQuickGroup } from './quick/groups.js'
+import { isRiskyTool, activeRiskSummary, toolSummary, sendKeyLabel } from './constants.js'
+import { loadQuickGroups, saveQuickGroups, normalizeQuickGroup, resolveQuickModel } from './quick/groups.js'
 import Icon from './components/Icon.vue'
 import Sidebar from './components/Sidebar.vue'
 import TopRail from './components/TopRail.vue'
 import StatusReadout from './components/StatusReadout.vue'
+import QuickStatus from './components/QuickStatus.vue'
 import TurnList from './components/TurnList.vue'
 import Composer from './components/Composer.vue'
 import QuickImageComposer from './components/QuickImageComposer.vue'
@@ -84,6 +85,9 @@ const quickProvider = computed(() => {
   return quickState.value.providers.find(p => p.id === id) || null
 })
 const quickConfigured = computed(() => !!(quickProvider.value && (quickProvider.value.hasKey || quickProvider.value.optionalKey)))
+const quickProviderName = computed(() => (quickProvider.value && quickProvider.value.name) || '')
+const quickModelName = computed(() => resolveQuickModel(activeQuickGroup.value, quickProvider.value))
+const quickInvalid = computed(() => !!(activeQuickGroup.value && activeQuickGroup.value.providerId && !quickProvider.value))
 function loadQuickState() {
   try {
     if (window.piBridge && window.piBridge.quickState) quickState.value = window.piBridge.quickState() || quickState.value
@@ -92,6 +96,10 @@ function loadQuickState() {
 
 const sessions = ref([])
 const currentSession = ref(null)
+const lastSessionByMode = { quick: '', workbench: '' }
+watch(currentSession, s => {
+  if (s && s.mode) lastSessionByMode[s.mode] = s.id
+})
 const messages = computed(() => currentSession.value ? currentSession.value.messages : [])
 
 const PAGE_SIZE = 60
@@ -110,6 +118,9 @@ function resetPaging() { visibleCount.value = PAGE_SIZE }
 const inputText = ref('')
 const images = ref([])
 const attachedFiles = ref([])
+// 附件按分组缓存，切换分组/模式时不串台，也不丢失未发送内容
+const attachmentCache = new Map()
+let editSnapshot = null
 const files = ref([])
 const filesLoading = ref(false)
 // 编辑历史用户消息（快速模式）：发送时从该条起截断并重新生成
@@ -119,6 +130,22 @@ const editingMessage = ref(false)
 const runStates = reactive(new Map()) // sessionId -> run state
 const running = computed(() => !!(currentSession.value && runStates.has(currentSession.value.id)))
 const anyRunning = computed(() => runStates.size > 0)
+const runningGroupIds = computed(() => {
+  const out = new Set()
+  for (const [, state] of runStates) {
+    const gid = state.session && state.session.groupId
+    if (gid) out.add(gid)
+  }
+  return [...out]
+})
+const quickRunCount = computed(() => {
+  let n = 0
+  for (const [, state] of runStates) {
+    if (state.session && state.session.mode === 'quick') n++
+  }
+  return n
+})
+const runningSessionIds = computed(() => [...runStates.keys()])
 const runPhase = computed(() => {
   const s = currentSession.value ? runStates.get(currentSession.value.id) : null
   return s ? s.phase : ''
@@ -148,11 +175,9 @@ function setNotifyEnabled(v) {
 
 const settingsModalEl = ref(null)
 const chatEl = ref(null)
-const sidebarEl = ref(null)
 const composerEl = ref(null)
 
 const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform || '')
-const historyKey = isMac ? '⌘K' : 'Ctrl K'
 
 const { pendingKey: deleteConfirmId, confirm: confirmDelete, reset: resetDeleteConfirm } = useConfirm()
 function requestDeleteSession(id) {
@@ -204,6 +229,10 @@ function openSettingsTab(tabId, opts) {
     if (settingsModalEl.value && settingsModalEl.value.openTab) settingsModalEl.value.openTab(tabId, opts)
   })
 }
+function openQuickGroupSettings() {
+  const g = activeQuickGroup.value
+  openSettingsTab('quick', g ? { editQuickGroupId: g.id } : undefined)
+}
 
 function effectiveGroupCwd(g) {
   if (mode.value === 'quick') return ''
@@ -233,14 +262,9 @@ const {
   models, skills, piStatus, engine, defaults, envInfo, showEnvHelp,
   hydrateFromCacheAsync, loadDefaults, loadModelsAsync, refreshModels, loadSkillsAsync,
   loadEnvAsync, recheckEnv, installPi, prewarmActive, openPath, openExternal,
-  getLastSkillsCwd,
 } = usePiEnv({
   getCwd: () => effectiveGroupCwd(activeGroup.value),
-  getLean: () => ({
-    tool: toolForSession(currentSession.value, activeGroup.value),
-    sessionId: (mode.value === 'workbench' && currentSession.value && currentSession.value.mode === 'workbench')
-      ? currentSession.value.piSessionId : '',
-  }),
+  getLean: () => flagsForSession(currentSession.value),
   showToast,
   copyText,
 })
@@ -261,12 +285,12 @@ async function loadTemplates() {
   }
 }
 
-const sendKeyChip = computed(() => sendKeyMode.value === 'enter' ? 'Enter' : (isMac ? '⌘+↵' : 'Ctrl+↵'))
+const sendKeyChip = computed(() => sendKeyLabel(sendKeyMode.value, isMac))
 function toggleSendKey() {
   setSendKeyMode(sendKeyMode.value === 'enter' ? 'ctrl' : 'enter')
 }
 function maybePrewarmRpc() {
-  // 工作台的审批、压缩、fork、插话都依赖 RPC 常驻进程，不再由旧「响应模式」开关控制
+  // 工作台的审批、压缩、fork、插话都依赖 RPC 常驻进程，不再由旧的引擎开关控制
   if (mode.value !== 'workbench') return
   if (!window.piBridge || !window.piBridge.prewarmRpc) return
   prewarmActive(currentSession.value ? currentSession.value.piSessionId : undefined).catch(() => {})
@@ -308,6 +332,9 @@ const emptyCopy = computed(() => {
   const g = activeGroup.value || {}
   if (mode.value === 'quick') {
     const base = QUICK_EMPTY_COPY[g.kind] || QUICK_EMPTY_COPY.chat
+    if (g.kind === 'translate' && !g.targetLang) {
+      return { desc: '自动判断源语言并翻译为对应语言，只输出译文', chips: base.chips }
+    }
     if (g.kind === 'translate' && g.targetLang && g.targetLang !== '中英互译') {
       return { desc: `把内容翻译成${g.targetLang}，只输出译文`, chips: [`把下面内容翻译成${g.targetLang}：\n`] }
     }
@@ -341,6 +368,25 @@ function fillChip(text) {
   composerEl.value && composerEl.value.focusInput(text.length)
 }
 
+function saveAttachments() {
+  attachmentCache.set(activeKey.value, { images: images.value.slice(), files: attachedFiles.value.slice() })
+}
+function restoreAttachments() {
+  const cached = attachmentCache.get(activeKey.value)
+  images.value = cached ? cached.images.slice() : []
+  attachedFiles.value = cached ? cached.files.slice() : []
+}
+function loadAttachmentsFor(key) {
+  const cached = attachmentCache.get(key)
+  images.value = cached ? cached.images.slice() : []
+  attachedFiles.value = cached ? cached.files.slice() : []
+}
+function clearAttachments() {
+  images.value = []
+  attachedFiles.value = []
+  attachmentCache.delete(activeKey.value)
+}
+
 function editUserMessage(msg) {
   const s = currentSession.value
   if (!s || s.mode !== 'quick' || runStates.has(s.id)) return
@@ -348,19 +394,33 @@ function editUserMessage(msg) {
   if (idx < 0) return
   editingIndex = idx
   editingMessage.value = true
+  editSnapshot = { text: inputText.value, images: images.value.slice(), files: attachedFiles.value.slice() }
   images.value = []
   attachedFiles.value = []
+  // 编辑带图消息时把原图重新挂回输入区，避免重发时静默丢图
+  for (const p of (msg.imagePaths || [])) {
+    try {
+      const d = window.piBridge && window.piBridge.quickReadImage ? window.piBridge.quickReadImage(p) : ''
+      if (d) addImage(d)
+    } catch (_) {}
+  }
   inputText.value = msg.text === '(图片)' ? '' : (msg.text || '')
   nextTick(() => composerEl.value && composerEl.value.focusInput(inputText.value.length))
 }
 function cancelEditing() {
   editingIndex = -1
   editingMessage.value = false
-  inputText.value = ''
+  if (editSnapshot) {
+    inputText.value = editSnapshot.text
+    images.value = editSnapshot.images
+    attachedFiles.value = editSnapshot.files
+  }
+  editSnapshot = null
 }
 function resetEditing() {
   editingIndex = -1
   editingMessage.value = false
+  editSnapshot = null
 }
 
 let scrollScheduled = false
@@ -418,6 +478,16 @@ function scheduleRunFlush(state) {
   }
 }
 
+function notifyBackground(session, body) {
+  if (!notifyEnabled.value) return
+  try {
+    if (window.utools && window.utools.showNotification) {
+      const fallback = (session && session.mode === 'quick') ? '快速会话' : '工作台会话'
+      window.utools.showNotification(`${(session && session.title) || fallback} · ${body}`)
+    }
+  } catch (_) {}
+}
+
 function finalizeRun(sessionId, aborted, error) {
   const state = runStates.get(sessionId)
   if (!state || state.finalized) return
@@ -446,15 +516,9 @@ function finalizeRun(sessionId, aborted, error) {
     if (state.assistant && state.assistant.interrupted) showToast('会话已中断，可重试或继续发送')
     scrollChat()
     if (session && session.mode === 'workbench') refreshContextStats()
-  } else if (!state.cancelled && notifyEnabled.value) {
+  } else if (!state.cancelled) {
     // 后台完成/失败通知；等待审批时已单独通知
-    try {
-      if (window.utools && window.utools.showNotification) {
-        const title = (session && session.title) || '工作台会话'
-        const body = aborted ? '已停止' : error ? '运行失败' : '任务完成'
-        window.utools.showNotification(`${title} · ${body}`)
-      }
-    } catch (_) {}
+    notifyBackground(session, aborted ? '已停止' : error ? '运行失败' : '任务完成')
   }
   // 本轮文件变更：异步计算 diff，不阻塞收口
   if (session && session.mode === 'workbench' && state.gitSnapshot && state.assistant &&
@@ -543,10 +607,7 @@ function cancelSubagent(agent) {
   const s = currentSession.value
   if (!s || s.mode !== 'workbench') return
   if (!window.piBridge || !window.piBridge.cancelSubagent) return showToast('当前环境不支持取消子代理')
-  window.piBridge.cancelSubagent(effectiveGroupCwd(activeGroup.value), {
-    tool: toolForSession(s, activeGroup.value),
-    sessionId: s.piSessionId,
-  }).then(() => showToast('已中止本轮运行（含子代理）')).catch(e => showToast('取消失败：' + String((e && e.message) || e)))
+  window.piBridge.cancelSubagent(effectiveGroupCwd(activeGroup.value), flagsForSession(s)).then(() => showToast('已中止本轮运行（含子代理）')).catch(e => showToast('取消失败：' + String((e && e.message) || e)))
 }
 async function refreshContextStats() {
   const s = currentSession.value
@@ -558,7 +619,7 @@ async function refreshContextStats() {
   try {
     const data = await window.piBridge.workbenchCommand(
       effectiveGroupCwd(activeGroup.value),
-      { tool: toolForSend(activeGroup.value), sessionId: s.piSessionId },
+      flagsForSession(s),
       'get_session_stats', {}
     )
     if (!currentSession.value || currentSession.value.id !== sid) return
@@ -575,7 +636,7 @@ async function compactSession() {
   try {
     const r = await window.piBridge.workbenchCommand(
       effectiveGroupCwd(activeGroup.value),
-      { tool: toolForSend(activeGroup.value), sessionId: s.piSessionId },
+      flagsForSession(s),
       'compact', {}
     )
     showToast(r && r.summary ? '上下文已压缩' : '压缩完成')
@@ -595,7 +656,7 @@ async function sendSteer() {
   try {
     await window.piBridge.workbenchCommand(
       effectiveGroupCwd(activeGroup.value),
-      { tool: toolForSend(activeGroup.value), sessionId: s.piSessionId },
+      flagsForSession(s),
       'steer', { message: text }
     )
     // 插话属于当前流式回合：插到最后一条 assistant 之前，保持 assistant 仍是最后一条（思考提示/重新生成依赖这一点）
@@ -625,8 +686,16 @@ const forkMessages = ref([])
 const forkLoading = ref(false)
 const forking = ref(false)
 const cloning = ref(false)
+// 预热、运行与控制命令共用同一组会话参数，避免会话 overrides 后 RPC key 不一致
+function flagsForSession(session) {
+  const s = session || currentSession.value
+  return {
+    tool: toolForSession(s, activeGroup.value),
+    sessionId: (s && s.piSessionId) || '',
+  }
+}
 function wbFlags(s) {
-  return { tool: toolForSend(activeGroup.value), sessionId: s.piSessionId }
+  return flagsForSession(s)
 }
 async function openForkPicker() {
   const s = currentSession.value
@@ -646,25 +715,58 @@ async function openForkPicker() {
     forkLoading.value = false
   }
 }
-async function applyBranchResult(label) {
+async function applyBranchResult(label, sourceMsg) {
   const s = currentSession.value
+  if (!s) throw new Error('当前会话不存在')
+  const oldPiId = s.piSessionId
   const state = await window.piBridge.workbenchCommand(effectiveGroupCwd(activeGroup.value), wbFlags(s), 'get_state', {})
   const newId = state && state.sessionId ? String(state.sessionId) : ''
   if (!newId) throw new Error('未能获取新会话 ID')
-  const next = createSession(activeId.value, snapshotConfig(activeGroup.value), { mode: 'workbench' })
-  const messages = (s.messages || []).map(m => ({ ...m }))
+  const next = createSession(s.groupId || activeId.value, { ...(s.config || {}) }, { mode: 'workbench' })
+  let messages = (s.messages || []).map(m => ({ ...m }))
+  let truncated = false
+  if (label === '分叉' && sourceMsg) {
+    let idx = -1
+    // get_fork_messages 与本地用户消息通常按顺序一一对应，优先用 entryId 定位序号
+    const forkList = forkMessages.value || []
+    const fi = sourceMsg.entryId ? forkList.findIndex(x => x.entryId === sourceMsg.entryId) : -1
+    if (fi >= 0) {
+      const userIndexes = []
+      messages.forEach((m, i) => { if (m.role === 'user') userIndexes.push(i) })
+      if (userIndexes.length) idx = userIndexes[Math.min(fi, userIndexes.length - 1)]
+    }
+    // 回退：按文本匹配（Pi 的 text 可能带提示词前缀，允许包含关系）
+    const target = String(sourceMsg.text || '').trim()
+    if (idx < 0 && target) {
+      for (let i = messages.length - 1; i >= 0; i--) {
+        const m = messages[i]
+        if (m.role !== 'user') continue
+        const local = String(m.text || '').trim()
+        if (local && (local === target || target.includes(local))) { idx = i; break }
+      }
+    }
+    if (idx >= 0) { messages = messages.slice(0, idx + 1); truncated = true }
+    else showToast('未能精确定位分叉点，已保留完整记录')
+  }
+  const overrides = { ...(s.overrides || {}) }
   next.messages = messages
+  next.overrides = overrides
   next.title = ((s.title || '工作台会话') + ' · ' + label).slice(0, 40)
-  updateSession(next.id, { piSessionId: newId, messages, title: next.title, config: { ...(s.config || {}) } })
+  updateSession(next.id, {
+    piSessionId: newId, messages, overrides, title: next.title,
+    config: { ...(s.config || {}) },
+  })
   currentSession.value = next
   sessions.value = mode.value === 'workbench'
     ? listSessions({ mode: 'workbench', groupId: activeId.value })
     : sessions.value
   resetPaging()
   showForkPicker.value = false
-  // fork/clone 会改变进程内的活动会话：停掉旧进程，后续按新 sessionId 重新拉起
-  try { if (window.piBridge && window.piBridge.stopRpc) window.piBridge.stopRpc() } catch (_) {}
-  showToast('已创建' + label + '会话')
+  // 只停旧会话的常驻进程，避免打断其他并行会话
+  if (oldPiId && window.piBridge && window.piBridge.stopSessionRpc) {
+    try { window.piBridge.stopSessionRpc(oldPiId) } catch (_) {}
+  }
+  showToast('已创建' + label + '会话' + (truncated ? '（已截断到分叉点）' : ''))
   refreshContextStats()
 }
 async function doFork(msg) {
@@ -673,7 +775,7 @@ async function doFork(msg) {
   forking.value = true
   try {
     await window.piBridge.workbenchCommand(effectiveGroupCwd(activeGroup.value), wbFlags(s), 'fork', { entryId: msg && msg.entryId })
-    await applyBranchResult('分叉')
+    await applyBranchResult('分叉', msg)
   } catch (e) {
     showToast('分叉失败：' + String((e && e.message) || e))
   } finally {
@@ -699,13 +801,16 @@ async function cloneCurrent() {
 
 function onEsc() {
   if (previewImage.value) { previewImage.value = ''; return }
-  if (composerEl.value && composerEl.value.hasOpenMenu()) { composerEl.value.closeMenus(); return }
+  if (sessionConfirm.value) { sessionConfirm.value = null; return }
   if (showForkPicker.value) { showForkPicker.value = false; return }
-  if (drawerOpen.value) { drawerOpen.value = false; return }
-  if (showHistory.value) { showHistory.value = false; return }
   if (showSettings.value) {
     if (!(settingsModalEl.value && settingsModalEl.value.handleEsc())) showSettings.value = false
+    return
   }
+  if (showHistory.value) { showHistory.value = false; return }
+  if (drawerOpen.value) { drawerOpen.value = false; return }
+  if (pendingRiskConfirm.value) { pendingRiskConfirm.value = false; return }
+  if (composerEl.value && composerEl.value.hasOpenMenu()) { composerEl.value.closeMenus(); return }
 }
 
 function onEnterEvent(e, opts) {
@@ -902,31 +1007,8 @@ onUnmounted(() => {
   resetDeleteConfirm()
 })
 
-function isTypingTarget(el) {
-  if (!el) return false
-  const tag = String(el.tagName || '').toLowerCase()
-  return tag === 'input' || tag === 'textarea' || tag === 'select' || el.isContentEditable === true
-}
-
 function onGlobalKey(e) {
-  if (e.key === 'Escape') { onEsc(); return }
-  const mod = e.ctrlKey || e.metaKey
-  if (!mod) return
-  if (e.key === 'k' || e.key === 'K') {
-    e.preventDefault()
-    if (showSettings.value) return
-    if (layout.value === 'classic') { sidebarEl.value && sidebarEl.value.focusSearch(); return }
-    if (showHistory.value) showHistory.value = false
-    else openHistory()
-    return
-  }
-  if (/^[1-9]$/.test(e.key)) {
-    // 快捷键按当前模式的分组取数，避免快速模式下写入工作台分组 id
-    if (showSettings.value || showHistory.value || showForkPicker.value || drawerOpen.value) return
-    if (isTypingTarget(document.activeElement)) return
-    const g = visibleGroups.value[Number(e.key) - 1]
-    if (g) { e.preventDefault(); selectGroup(g.id) }
-  }
+  if (e.key === 'Escape' && !e.defaultPrevented) onEsc()
 }
 
 const historySessions = ref([])
@@ -941,6 +1023,7 @@ function switchHistoryMode(target) {
   if (next === mode.value) return
   syncDraftInMemory()
   flushDraft()
+  saveAttachments()
   resetEditing()
   legacyReadOnly.value = false
   sessionRiskConfirmed.value = false
@@ -951,10 +1034,16 @@ function switchHistoryMode(target) {
   savePrefsPatch({ mode: next })
   currentSession.value = null
   errorMsg.value = ''
+  contextInfo.value = null
   resetPaging()
-  refreshSessions()
+  loadAttachmentsFor(activeKey.value)
   restoreDraft()
+  refreshSessions()
+  const restoredHistorySession = restoreLastSessionForMode(next)
+  if (!restoredHistorySession) restoreAttachments()
   historySessions.value = listSessions({ mode: next })
+  // 抽屉内切换模式时保留抽屉本身，只切换其历史列表
+  if (restoredHistorySession) showHistory.value = true
   if (next === 'quick') loadQuickState()
   else ensureWorkbenchEnv()
 }
@@ -1134,8 +1223,7 @@ function handleEnter(action, opts) {
   }
   errorMsg.value = ''
   previewImage.value = ''
-  images.value = []
-  attachedFiles.value = []
+  clearAttachments()
 
   if ((type === 'over' || type === 'regex') && typeof payload === 'string') inputText.value = payload
   if (type === 'img' && payload) {
@@ -1159,6 +1247,7 @@ function selectGroup(id, opts) {
   if (!fromEnter) {
     syncDraftInMemory()
     flushDraft()
+    saveAttachments()
   }
   resetEditing()
   legacyReadOnly.value = false
@@ -1168,14 +1257,19 @@ function selectGroup(id, opts) {
   } else {
     activeId.value = id
   }
+  // 手动切换分组后不再有“上次当前会话”，避免切回模式时跳回旧分组
+  lastSessionByMode[mode.value] = ''
   if (fromEnter) return
   sessionRiskConfirmed.value = false
   pendingRiskConfirm.value = false
   pendingRegenerate = false
   historyFallbackNotified = false
   files.value = []
+  errorMsg.value = ''
+  contextInfo.value = null
   refreshSessions()
   restoreDraft()
+  restoreAttachments()
   if (mode.value === 'workbench') maybePrewarmRpc()
 }
 
@@ -1186,6 +1280,7 @@ function switchMode(next) {
   legacyReadOnly.value = false
   syncDraftInMemory()
   flushDraft()
+  saveAttachments()
   mode.value = target
   savePrefsPatch({ mode: target })
   sessionRiskConfirmed.value = false
@@ -1194,9 +1289,12 @@ function switchMode(next) {
   historyFallbackNotified = false
   currentSession.value = null
   errorMsg.value = ''
+  contextInfo.value = null
   showHistory.value = false
-  refreshSessions()
+  loadAttachmentsFor(activeKey.value)
   restoreDraft()
+  refreshSessions()
+  if (!restoreLastSessionForMode(target)) restoreAttachments()
   if (target === 'quick') loadQuickState()
   else {
     ensureWorkbenchEnv()
@@ -1254,6 +1352,14 @@ function restoreDraft() {
   inputText.value = cache[activeKey.value] || ''
   restoringDraft = false
 }
+function restoreLastSessionForMode(target) {
+  const id = lastSessionByMode[target]
+  if (!id) return false
+  const s = getSession(id)
+  if (!s || s.mode !== target) { lastSessionByMode[target] = ''; return false }
+  loadSession(id)
+  return true
+}
 
 function loadSession(id) {
   const s = getSession(id)
@@ -1262,6 +1368,7 @@ function loadSession(id) {
   resetEditing()
   syncDraftInMemory()
   flushDraft()
+  saveAttachments()
   // 历史会话自带模式与分组：加载时同步切换，避免跨模式串上下文
   if (s.mode === 'quick') {
     if (mode.value !== 'quick') { mode.value = 'quick'; savePrefsPatch({ mode: 'quick' }) }
@@ -1277,9 +1384,12 @@ function loadSession(id) {
     if (s.groupId && groups.value.some(g => g.id === s.groupId)) activeId.value = s.groupId
     sessions.value = listSessions({ mode: 'workbench', groupId: activeId.value })
   }
-  currentSession.value = s
+  // 运行中的会话必须以 runStates 内的同一对象为准，否则会拿到缺最后一条回答的副本
+  const live = runStates.get(s.id)
+  currentSession.value = (live && live.session) ? live.session : s
   errorMsg.value = ''
-  // 旧“极速模式”会话没有 Pi 落盘文件：默认只读，避免把历史误当上下文
+  contextInfo.value = null
+  // 旧版工作台会话没有 Pi 落盘文件：默认只读，避免把历史误当上下文
   legacyReadOnly.value = false
   if (s.mode === 'workbench' && s.piSessionId && Array.isArray(s.messages) && s.messages.length &&
       window.piBridge && window.piBridge.hasPiSessionFile) {
@@ -1291,8 +1401,8 @@ function loadSession(id) {
   historyFallbackNotified = false
   resetPaging()
   showHistory.value = false
-  // 历史会话可能属于别的分组：草稿跟随分组切换，避免输入内容串到另一个分组
-  if (activeKey.value !== prevKey) restoreDraft()
+  // 历史会话可能属于别的分组：草稿与附件跟随分组切换，避免输入内容串到另一个分组
+  if (activeKey.value !== prevKey) { restoreDraft(); restoreAttachments() }
   nextTick(() => scrollChat(true))
   if (mode.value === 'workbench') {
     refreshContextStats()
@@ -1316,8 +1426,10 @@ function newChat() {
   legacyReadOnly.value = false
   const kept = !!(inputText.value.trim() || images.value.length || attachedFiles.value.length)
   currentSession.value = null
+  lastSessionByMode[mode.value] = ''
   resetPaging()
   errorMsg.value = ''
+  contextInfo.value = null
   sessionRiskConfirmed.value = false
   pendingRiskConfirm.value = false
   pendingRegenerate = false
@@ -1357,6 +1469,7 @@ function removeSession(id) {
   historySessions.value = listSessions({ mode: mode.value })
   if (currentSession.value && currentSession.value.id === id) {
     currentSession.value = sessions.value.length ? getSession(sessions.value[0].id) : null
+    contextInfo.value = null
   }
   if (!sessions.value.length) showHistory.value = false
 }
@@ -1423,7 +1536,10 @@ const riskSummaryText = computed(() => activeRiskSummary(toolForSession(currentS
 
 // 逐工具审批：Pi 扩展通过 RPC extension_ui_request 发起，渲染层应答后回写
 const pendingApprovals = ref([])
-const approvalCurrent = computed(() => pendingApprovals.value[0] || null)
+const approvalCurrent = computed(() => {
+  const sid = currentSession.value && currentSession.value.id
+  return sid ? (pendingApprovals.value.find(a => a.sessionId === sid) || null) : null
+})
 function onExtensionUi(rec, sessionId) {
   if (!rec) return
   if (rec.method === 'notify') {
@@ -1443,15 +1559,17 @@ function onExtensionUi(rec, sessionId) {
     return
   }
   if (rec.method !== 'select' && rec.method !== 'confirm') return
+  const state = sessionId ? runStates.get(sessionId) : null
   const item = {
     id: rec.id,
     method: rec.method,
     title: rec.title || rec.message || 'Pi 请求执行高风险操作',
     options: rec.method === 'confirm' ? ['允许', '拒绝'] : (Array.isArray(rec.options) ? rec.options : ['允许本次', '拒绝']),
     sessionId: sessionId || '',
+    cwd: (state && state.cwd) || effectiveGroupCwd(activeGroup.value),
+    sessionTitle: (state && state.session && state.session.title) || '',
   }
   pendingApprovals.value.push(item)
-  const state = sessionId ? runStates.get(sessionId) : null
   if (state) state.phase = 'awaiting_approval'
   try {
     if (notifyEnabled.value && typeof document !== 'undefined' && document.hidden && window.utools && window.utools.showNotification) {
@@ -1471,7 +1589,7 @@ function resolveApproval(choice, target) {
   try {
     ok = window.piBridge.respondExtensionUi(item.id, payload, {
       sessionId: item.sessionId,
-      cwd: effectiveGroupCwd(activeGroup.value),
+      cwd: item.cwd || effectiveGroupCwd(activeGroup.value),
       title: item.title,
       decision: choice,
     })
@@ -1525,8 +1643,8 @@ function dispatchRun(session, g, { prompt, promptPreview, sendFiles, hadHistory 
         prompt, model, thinking, cwd: g.cwd || '', files: sendFiles,
         sessionId: session.piSessionId,
         tool,
-        groupId: activeId.value,
-        groupName: (activeGroup.value && activeGroup.value.name) || '',
+        groupId: session.groupId || activeId.value,
+        groupName: ((groups.value.find(g => g.id === session.groupId) || activeGroup.value) || {}).name || '',
         promptPreview,
         hasLocalHistory: hadHistory,
         requireRpc: true,
@@ -1591,7 +1709,7 @@ function dispatchRun(session, g, { prompt, promptPreview, sendFiles, hadHistory 
       historyFallbackNotified = true
       showToast(handle.sessionResumed === false
         ? '该历史会话尚无 Pi 落盘记录，本条作为新对话开始'
-        : '历史会话已自动使用标准模式续接上下文')
+        : '历史会话已切换为逐次启动续接上下文')
     }
     return true
   } catch (e) {
@@ -1609,14 +1727,34 @@ function dispatchRun(session, g, { prompt, promptPreview, sendFiles, hadHistory 
 function providerIdFor(g) {
   return (g && g.providerId) || quickState.value.activeId || ''
 }
-function imageModelFor(g, provider) {
-  return (g && g.imageModel) || (provider && provider.imageModel) || ''
+function ensureQuickReady(g) {
+  const provider = quickProvider.value
+  let error = ''
+  if (!provider) {
+    error = g && g.providerId
+      ? '当前分组指定的供应商不存在或已删除，请在 设置 → 快速 中重新选择'
+      : '快速模式还没有可用的默认供应商，请在 设置 → 快速 中选择'
+  } else if (!(provider.hasKey || provider.optionalKey)) {
+    error = `供应商「${provider.name}」尚未配置 API Key，请在 设置 → 快速 中填写`
+  } else if (!resolveQuickModel(g, provider)) {
+    error = g && g.kind === 'image'
+      ? '请先在 设置 → 快速 中填写生图模型 ID（仅支持 OpenAI Images 兼容端点）'
+      : '请先在 设置 → 快速 中选择或填写模型 ID'
+  }
+  return { ok: !error, provider, error }
+}
+function failQuickReady(error) {
+  if (!error) return false
+  errorMsg.value = error
+  showToast(error)
+  openSettingsTab('quick')
+  return true
 }
 function ensureQuickSession(g) {
   const pid = providerIdFor(g)
   if (!currentSession.value || currentSession.value.mode !== 'quick' || currentSession.value.groupId !== g.id) {
     currentSession.value = createSession(g.id, {
-      providerId: pid, model: g.model || '', kind: g.kind,
+      providerId: pid, model: resolveQuickModel(g, quickProvider.value), kind: g.kind,
     }, { mode: 'quick', kind: g.kind })
     sessions.value = listSessions({ mode: 'quick', groupId: g.id })
     resetPaging()
@@ -1637,12 +1775,21 @@ function buildQuickApiMessages(g, session, currentUser, imageDataUrls) {
   const msgs = []
   if (g.prompt && g.prompt.trim()) msgs.push({ role: 'system', content: g.prompt.trim() })
   if (g.kind === 'translate') {
-    const lang = (g.targetLang || '中英互译').trim()
-    const langHint = lang === '中英互译'
-      ? '若输入主要为中文则译为英文，若为外文则译为中文。'
-      : `目标语言：${lang}。`
+    const lang = (g.targetLang || '').trim()
+    const langHint = !lang
+      ? '自动判断源语言并翻译为对应语言。'
+      : (lang === '中英互译'
+        ? '若输入主要为中文则译为英文，若为外文则译为中文。'
+        : `目标语言：${lang}。`)
     msgs.push({ role: 'system', content: `只输出译文，保留原文结构与换行。${langHint}` })
-    msgs.push({ role: 'user', content: currentUser || '' })
+    if (imageDataUrls && imageDataUrls.length) {
+      const parts = []
+      if (currentUser) parts.push({ type: 'text', text: currentUser })
+      for (const url of imageDataUrls) parts.push({ type: 'image_url', image_url: { url } })
+      msgs.push({ role: 'user', content: parts })
+    } else {
+      msgs.push({ role: 'user', content: currentUser || '' })
+    }
     return msgs
   }
   // 对话：只回传文本历史，图片仅随当前消息发送，避免反复搬运本地文件
@@ -1685,7 +1832,7 @@ function dispatchQuickChat(session, g, apiMessages, promptPreview) {
   try {
     state.handle = window.piBridge.quickChat({
       providerId: providerIdFor(g),
-      model: g.model || '',
+      model: resolveQuickModel(g, quickProvider.value),
       messages: apiMessages,
     }, {
       onText: delta => {
@@ -1711,78 +1858,65 @@ function dispatchQuickChat(session, g, apiMessages, promptPreview) {
 async function sendQuick() {
   const g = activeQuickGroup.value
   if (!g) return
-  if (g.kind === 'image') return sendQuickImage(g)
-  if (!window.piBridge || !window.piBridge.quickChat) {
-    errorMsg.value = '快速模式桥未加载，需在 uTools 中运行'
-    return
-  }
-  if (currentSession.value && runStates.has(currentSession.value.id)) return
-  if (pendingImageReads.length) {
-    sending = true
-    try { await Promise.all(pendingImageReads) } finally { sending = false }
+  if (sending) return
+  sending = true
+  try {
+    if (g.kind === 'image') return sendQuickImage(g)
+    if (!window.piBridge || !window.piBridge.quickChat) {
+      errorMsg.value = '快速模式桥未加载，需在 uTools 中运行'
+      return
+    }
     if (currentSession.value && runStates.has(currentSession.value.id)) return
+    if (pendingImageReads.length) {
+      await Promise.all(pendingImageReads)
+      if (currentSession.value && runStates.has(currentSession.value.id)) return
+    }
+    if (!inputText.value.trim() && !images.value.length) return
+    const ready = ensureQuickReady(g)
+    if (!ready.ok) { failQuickReady(ready.error); return }
+    const provider = ready.provider
+    if (images.value.length && !provider.vision) {
+      errorMsg.value = '当前供应商未标记支持视觉，请移除图片或更换供应商'
+      return
+    }
+    const userText = inputText.value.trim()
+    const dataUrls = images.value.map(i => i.dataUrl)
+    let imagePaths = []
+    try { imagePaths = await saveQuickImages(dataUrls) } catch (e) {
+      errorMsg.value = String((e && e.message) || e)
+      return
+    }
+    // 编辑历史消息：从该条起截断，发送后重新生成
+    let editedRemoved = null
+    if (editingIndex >= 0 && currentSession.value && currentSession.value.mode === 'quick') {
+      editedRemoved = currentSession.value.messages.splice(editingIndex)
+      resetEditing()
+    }
+    const session = ensureQuickSession(g)
+    if (runStates.has(session.id)) return
+    session.messages.push({
+      role: 'user', text: userText || '(图片)',
+      ...(imagePaths.length ? { imageCount: imagePaths.length, imagePaths } : {}),
+    })
+    if (session.title === '新对话') session.title = titleFromText(userText || '图片')
+    session.messages.push({ role: 'assistant', text: '', thinking: '', tools: [], error: '', aborted: false })
+    updateSession(session.id, {
+      config: { providerId: providerIdFor(g), model: resolveQuickModel(g, provider) },
+      messages: session.messages,
+      title: session.title,
+    })
+    // 截断掉的历史消息里的图片：确认没有其他会话引用后再清理
+    if (editedRemoved) deleteUnreferencedImages(collectSessionImagePaths({ messages: editedRemoved }))
+    inputText.value = ''
+    clearAttachments()
+    errorMsg.value = ''
+    composerEl.value && composerEl.value.closeMenus()
+    const cache = ensureDraftCache()
+    if (cache[activeKey.value]) { cache[activeKey.value] = ''; draftDirty = true; flushDraft() }
+    dispatchQuickChat(session, g, buildQuickApiMessages(g, session, userText, dataUrls), userText.slice(0, 80))
+  } finally {
+    sending = false
   }
-  if (!inputText.value.trim() && !images.value.length) return
-  const provider = quickProvider.value
-  if (!provider) {
-    errorMsg.value = g.providerId
-      ? '当前分组指定的供应商不存在或已删除，请在 设置 → 快速 中重新选择'
-      : '快速模式还没有可用的默认供应商，请在 设置 → 快速 中选择'
-    showToast('未找到当前分组的供应商')
-    openSettingsTab('quick')
-    return
-  }
-  if (!(provider.hasKey || provider.optionalKey)) {
-    errorMsg.value = `供应商「${provider.name}」尚未配置 API Key，请在 设置 → 快速 中填写`
-    showToast('供应商尚未配置 API Key')
-    openSettingsTab('quick')
-    return
-  }
-  if (!(g.model || provider.model)) {
-    errorMsg.value = '请先在 设置 → 快速 中选择或填写模型 ID'
-    openSettingsTab('quick')
-    return
-  }
-  if (images.value.length && !provider.vision) {
-    errorMsg.value = '当前供应商未标记支持视觉，请移除图片或更换供应商'
-    return
-  }
-  const userText = inputText.value.trim()
-  const dataUrls = images.value.map(i => i.dataUrl)
-  let imagePaths = []
-  try { imagePaths = await saveQuickImages(dataUrls) } catch (e) {
-    errorMsg.value = String((e && e.message) || e)
-    return
-  }
-  // 编辑历史消息：从该条起截断，发送后重新生成
-  let editedRemoved = null
-  if (editingIndex >= 0 && currentSession.value && currentSession.value.mode === 'quick') {
-    editedRemoved = currentSession.value.messages.splice(editingIndex)
-    resetEditing()
-  }
-  const session = ensureQuickSession(g)
-  if (runStates.has(session.id)) return
-  session.messages.push({
-    role: 'user', text: userText || '(图片)',
-    ...(imagePaths.length ? { imageCount: imagePaths.length, imagePaths } : {}),
-  })
-  if (session.title === '新对话') session.title = titleFromText(userText || '图片')
-  session.messages.push({ role: 'assistant', text: '', thinking: '', tools: [], error: '', aborted: false })
-  updateSession(session.id, {
-    config: { providerId: providerIdFor(g), model: g.model || '' },
-    messages: session.messages,
-    title: session.title,
-  })
-  // 截断掉的历史消息里的图片：确认没有其他会话引用后再清理
-  if (editedRemoved) deleteUnreferencedImages(collectSessionImagePaths({ messages: editedRemoved }))
-  inputText.value = ''
-  images.value = []
-  attachedFiles.value = []
-  errorMsg.value = ''
-  composerEl.value && composerEl.value.closeMenus()
-  const cache = ensureDraftCache()
-  if (cache[activeKey.value]) { cache[activeKey.value] = ''; draftDirty = true; flushDraft() }
-  dispatchQuickChat(session, g, buildQuickApiMessages(g, session, userText, dataUrls), userText.slice(0, 80))
 }
 async function runQuickImage(g, session, prompt) {
   if (runStates.has(session.id)) return
@@ -1790,20 +1924,22 @@ async function runQuickImage(g, session, prompt) {
   state.phase = 'image'
   runStates.set(session.id, state)
   errorMsg.value = ''
-  currentSession.value = session
   // 先落一条占位回答：生成期间时间线要能看到进度，而不是只有输入区的停止按钮
   const assistant = { role: 'assistant', text: '', images: [], error: '', aborted: false, pending: true }
   session.messages.push(assistant)
   updateSession(session.id, { messages: session.messages })
   scrollChat()
+  const requestId = 'img-' + session.id + '-' + Date.now().toString(36)
+  state.imageRequestId = requestId
   let r
   try {
     r = await window.piBridge.quickImage({
       providerId: providerIdFor(g),
-      model: imageModelFor(g, quickProvider.value),
+      model: resolveQuickModel(g, quickProvider.value),
       prompt,
       n: g.n || 1,
       size: g.size || '1024x1024',
+      requestId,
     })
   } catch (e) {
     r = { ok: false, error: String((e && e.message) || e) }
@@ -1814,7 +1950,6 @@ async function runQuickImage(g, session, prompt) {
     assistant.aborted = true
   } else if (!r || !r.ok) {
     assistant.error = (r && r.error) || '生成失败'
-    errorMsg.value = (r && r.error) || '生成失败'
   } else {
     assistant.images = r.images.map(i => ({ path: i.path, dataUrl: i.dataUrl }))
     assistant.revisedPrompt = (r.images[0] && r.images[0].revisedPrompt) || ''
@@ -1822,38 +1957,28 @@ async function runQuickImage(g, session, prompt) {
   updateSession(session.id, { messages: session.messages, title: session.title })
   refreshSessionsKeep()
   scrollChat()
+  const isCurrent = !!(currentSession.value && currentSession.value.id === session.id)
+  if (!isCurrent && !state.cancelled) {
+    notifyBackground(session, assistant.aborted ? '已停止' : assistant.error ? '生成失败' : '生图完成')
+  }
 }
 async function sendQuickImage(g) {
   const prompt = inputText.value.trim()
   if (!prompt) return
   if (currentSession.value && runStates.has(currentSession.value.id)) return
-  const provider = quickProvider.value
-  if (!provider) {
-    errorMsg.value = g.providerId
-      ? '当前分组指定的供应商不存在或已删除，请在 设置 → 快速 中重新选择'
-      : '快速模式还没有可用的默认供应商，请在 设置 → 快速 中选择'
-    openSettingsTab('quick')
-    return
-  }
-  if (!(provider.hasKey || provider.optionalKey)) {
-    errorMsg.value = `供应商「${provider.name}」尚未配置 API Key，请在 设置 → 快速 中填写`
-    openSettingsTab('quick')
-    return
-  }
-  if (!imageModelFor(g, provider)) {
-    errorMsg.value = '请先在 设置 → 快速 中填写生图模型 ID（仅支持 OpenAI Images 兼容端点）'
-    openSettingsTab('quick')
-    return
-  }
+  const ready = ensureQuickReady(g)
+  if (!ready.ok) { failQuickReady(ready.error); return }
+  const provider = ready.provider
   const session = ensureQuickSession(g)
   session.messages.push({ role: 'user', text: prompt })
   if (session.title === '新对话') session.title = titleFromText(prompt)
   updateSession(session.id, {
-    config: { providerId: providerIdFor(g), imageModel: imageModelFor(g, provider) },
+    config: { providerId: providerIdFor(g), imageModel: resolveQuickModel(g, provider) },
     messages: session.messages,
     title: session.title,
   })
   inputText.value = ''
+  clearAttachments()
   resetPaging()
   await runQuickImage(g, session, prompt)
 }
@@ -1870,9 +1995,10 @@ async function regenerateQuick() {
   if (userIdx < 0) return
   const userMsg = msgs[userIdx]
   const userText = (userMsg.text === '(图片)' || userMsg.text === '(附件)') ? '' : (userMsg.text || '')
+  const ready = ensureQuickReady(g)
+  if (!ready.ok) { failQuickReady(ready.error); return }
   if (g.kind === 'image') {
     if (!userText) return
-    if (!imageModelFor(g, quickProvider.value)) { errorMsg.value = '请先填写生图模型 ID'; return }
     const removed = session.messages.splice(userIdx + 1)
     updateSession(session.id, { messages: session.messages })
     deleteUnreferencedImages(collectSessionImagePaths({ messages: removed }))
@@ -1880,7 +2006,6 @@ async function regenerateQuick() {
     return
   }
   if (!window.piBridge || !window.piBridge.quickChat) return
-  if (!quickConfigured.value) { errorMsg.value = '请先配置快速模式供应商'; return }
   const dataUrls = []
   for (const p of (userMsg.imagePaths || [])) {
     const d = window.piBridge.quickReadImage(p)
@@ -2050,7 +2175,9 @@ function cancel() {
   state.cancelled = true
   if (state.handle && state.handle.cancel) { try { state.handle.cancel() } catch (_) {} }
   if (mode.value === 'quick' && activeQuickGroup.value && activeQuickGroup.value.kind === 'image') {
-    if (window.piBridge && window.piBridge.quickCancelImage) { try { window.piBridge.quickCancelImage() } catch (_) {} }
+    if (window.piBridge && window.piBridge.quickCancelImage) {
+      try { window.piBridge.quickCancelImage(state.imageRequestId || '') } catch (_) {}
+    }
     showToast('已取消生成')
     return
   }
@@ -2060,14 +2187,18 @@ function cancel() {
 }
 
 function cancelAllRuns() {
+  const imageIds = []
   for (const [sid, state] of runStates) {
     state.cancelled = true
+    if (state.imageRequestId) imageIds.push(state.imageRequestId)
     if (state.handle && state.handle.cancel) { try { state.handle.cancel() } catch (_) {} }
     if (!state.handle || state.handle.mode === 'queued') finalizeRun(sid, true, '')
   }
   try {
     if (window.piBridge && window.piBridge.stopAllRuns) window.piBridge.stopAllRuns()
-    if (window.piBridge && window.piBridge.quickCancelImage) window.piBridge.quickCancelImage()
+    if (window.piBridge && window.piBridge.quickCancelImage) {
+      for (const id of imageIds) { try { window.piBridge.quickCancelImage(id) } catch (_) {} }
+    }
   } catch (_) {}
 }
 function scrollChat(force) {
@@ -2133,7 +2264,7 @@ async function onSessionOverride(patch) {
   if (patch && patch.mcp === 'all') {
     sessionConfirm.value = {
       title: '确认启用全部 MCP 工具？',
-      message: '本会话将加载分组允许的全部 MCP 服务器工具，可能执行本地命令或访问网络。',
+      message: '本会话将加载所有已配置的 MCP 服务器工具（不受分组白名单限制），可能执行本地命令或访问网络。',
       detail: [`会话：${s.title || '未命名'}`, '范围：当前会话'],
       patch,
     }
@@ -2248,8 +2379,23 @@ function onDeleteGroup(g) {
   deleteUnreferencedImages(imgPaths)
   groups.value = groups.value.filter(x => x.id !== g.id)
   saveGroups(groups.value)
-  if (activeId.value === g.id) { activeId.value = groups.value[0].id; saveActiveId(activeId.value); refreshSessions() }
-  else sessions.value = listSessions(activeId.value)
+  attachmentCache.delete(g.id)
+  const activeDeleted = activeId.value === g.id
+  if (activeDeleted) {
+    activeId.value = groups.value[0].id
+    saveActiveId(activeId.value)
+    lastSessionByMode.workbench = ''
+  }
+  // 在工作台模式下删分组时才更新工作台会话列表，避免覆盖快速模式侧栏
+  if (mode.value === 'workbench') {
+    if (activeDeleted) {
+      errorMsg.value = ''
+      contextInfo.value = null
+      refreshSessions()
+    } else {
+      sessions.value = listSessions(activeId.value)
+    }
+  }
   showSettings.value = false
 }
 
@@ -2265,9 +2411,14 @@ function clearQuickHistory() {
   if (paths.length && window.piBridge && window.piBridge.deleteImages) {
     try { window.piBridge.deleteImages(paths) } catch (_) {}
   }
-  currentSession.value = null
-  sessions.value = []
-  historySessions.value = []
+  // 只清理当前处于快速模式时的界面状态；工作台侧栏不能被快速历史清除影响
+  if (mode.value === 'quick') {
+    currentSession.value = null
+    lastSessionByMode.quick = ''
+    errorMsg.value = ''
+    sessions.value = []
+    historySessions.value = []
+  }
   showToast('已清空快速历史')
 }
 function clearWorkbenchHistory() {
@@ -2291,10 +2442,15 @@ function clearWorkbenchHistory() {
       for (const id of piIds) { try { window.piBridge.deletePiSession(id) } catch (_) {} }
     }
   }
-  currentSession.value = null
-  legacyReadOnly.value = false
-  sessions.value = []
-  historySessions.value = []
+  // 只清理当前处于工作台模式时的界面状态；快速侧栏不能被工作台转录清除影响
+  if (mode.value === 'workbench') {
+    currentSession.value = null
+    lastSessionByMode.workbench = ''
+    contextInfo.value = null
+    legacyReadOnly.value = false
+    sessions.value = []
+    historySessions.value = []
+  }
   showToast('已清空工作台转录')
 }
 function clearImagesOnly() {
@@ -2319,7 +2475,11 @@ function clearAllConversations() {
     }
   }
   currentSession.value = null
+  lastSessionByMode.quick = ''
+  lastSessionByMode.workbench = ''
+  contextInfo.value = null
   sessions.value = []
+  historySessions.value = []
   showHistory.value = false
   showToast(`已清空 ${list.length} 个对话`)
 }
@@ -2342,6 +2502,14 @@ function onQuickGroupsSaved(list) {
   saveQuickGroups(quickGroups.value)
   if (!quickGroups.value.some(g => g.id === activeQuickId.value)) {
     activeQuickId.value = quickGroups.value[0] ? quickGroups.value[0].id : 'q-chat'
+    if (mode.value === 'quick') {
+      resetEditing()
+      errorMsg.value = ''
+      currentSession.value = null
+      refreshSessions()
+      restoreDraft()
+      restoreAttachments()
+    }
   }
 }
 function onDeleteQuickGroup(g) {
@@ -2359,6 +2527,7 @@ function onDeleteQuickGroup(g) {
   }
   quickGroups.value = quickGroups.value.filter(x => x.id !== g.id)
   saveQuickGroups(quickGroups.value)
+  attachmentCache.delete(g.id)
   const activeDeleted = activeQuickId.value === g.id
   if (activeDeleted) {
     activeQuickId.value = quickGroups.value[0] ? quickGroups.value[0].id : 'q-chat'
@@ -2366,8 +2535,18 @@ function onDeleteQuickGroup(g) {
   }
   // 在工作台模式下删快速分组时，不能把侧栏会话与当前工作台会话切走
   if (mode.value === 'quick') {
-    if (activeDeleted) currentSession.value = null
-    sessions.value = listSessions({ mode: 'quick', groupId: activeQuickId.value })
+    if (activeDeleted) {
+      resetEditing()
+      currentSession.value = null
+      lastSessionByMode.quick = ''
+      errorMsg.value = ''
+      contextInfo.value = null
+      refreshSessions()
+      restoreDraft()
+      restoreAttachments()
+    } else {
+      sessions.value = listSessions({ mode: 'quick', groupId: activeQuickId.value })
+    }
   }
   showSettings.value = false
   showToast(list.length ? `已删除分组「${g.name}」及 ${list.length} 个对话` : `已删除分组「${g.name}」`)
@@ -2402,18 +2581,20 @@ function onConfigSaved() {
     <div class="shell">
       <Sidebar
         v-if="layout === 'classic'"
-        ref="sidebarEl"
         :groups="visibleGroups"
         :active-id="visibleActiveId"
         :sessions="sessions"
         :current-session-id="currentSession ? currentSession.id : ''"
         :confirm-delete-id="deleteConfirmId"
         :mode="mode"
+        :running-group-ids="runningGroupIds"
+        :running-session-ids="runningSessionIds"
         @new-chat="newChat"
         @select-group="selectGroup"
         @load-session="loadSession"
         @request-delete-session="requestDeleteSession"
         @export-current="exportCurrent"
+        @open-history="openHistory"
         @open-settings="showSettings = true"
         @switch-layout="setLayout('console')"
         @switch-mode="switchMode"
@@ -2424,8 +2605,8 @@ function onConfigSaved() {
           v-if="layout === 'console'"
           :groups="visibleGroups"
           :active-id="visibleActiveId"
-          :history-key="historyKey"
           :mode="mode"
+          :running-group-ids="runningGroupIds"
           @select-group="selectGroup"
           @new-chat="newChat"
           @open-history="openHistory"
@@ -2437,11 +2618,14 @@ function onConfigSaved() {
 
         <header v-else class="panel-head">
           <span class="panel-title">{{ activeGroup && activeGroup.name }}</span>
-          <button
+          <QuickStatus
             v-if="mode === 'quick'"
-            class="panel-sub" type="button" title="打开快速设置"
-            @click="openSettingsTab('quick')"
-          >{{ quickProvider ? (quickProvider.name + (quickProvider.model ? ' · ' + quickProvider.model : '')) : '未配置供应商' }}</button>
+            :provider-name="quickProviderName"
+            :model-name="quickModelName"
+            :invalid="quickInvalid"
+            :configured="quickConfigured"
+            @open="openQuickGroupSettings"
+          />
           <StatusReadout
             v-else-if="activeGroup"
             variant="header"
@@ -2449,7 +2633,6 @@ function onConfigSaved() {
             :models="models"
             :defaults="defaults"
             :cwd-label="activeCwdLabel"
-            :engine="engine"
             :rpc-status="rpcStatus"
             :disabled="running"
             @update-group="onQuickUpdateGroup"
@@ -2476,7 +2659,7 @@ function onConfigSaved() {
             :onboarding-state="mode === 'workbench' ? onboardingState : ''"
             :env-info="envInfo"
             :quick-mode="mode === 'quick'"
-            :can-edit="mode === 'quick'"
+            :can-edit="mode === 'quick' && !(activeQuickGroup && activeQuickGroup.kind === 'image')"
             @earlier="showEarlier"
             @chip="fillChip"
             @copy="copyText"
@@ -2498,6 +2681,7 @@ function onConfigSaved() {
         <SessionControls
           v-if="mode === 'workbench' && currentSession && currentSession.mode === 'workbench'"
           :session="currentSession"
+          :group="activeGroup"
           :models="models"
           :defaults="defaults"
           :disabled="running"
@@ -2509,7 +2693,7 @@ function onConfigSaved() {
         </div>
 
         <div v-if="mode === 'workbench' && currentSession && legacyReadOnly" class="readonly-banner">
-          <span>该历史会话没有本机 Pi 会话文件，仅可查看（旧“极速模式”记录）。</span>
+          <span>该历史会话没有本机 Pi 会话文件，仅可查看（旧版工作台记录）。</span>
           <button class="mini-btn" @click="continueLegacy">新上下文继续</button>
         </div>
 
@@ -2521,6 +2705,7 @@ function onConfigSaved() {
           :current-running="running"
           :queue-position="currentQueuePosition"
           :compacting="compacting"
+          :cloning="cloning"
           :can-fork="!!(currentSession && currentSession.mode === 'workbench' && currentSession.piSessionId)"
           :approval-count="pendingApprovals.length"
           :subagent-count="currentSubagents.filter(a => a.status === 'running').length"
@@ -2532,6 +2717,11 @@ function onConfigSaved() {
           @clone="cloneCurrent"
           @open-drawer="openDrawer"
         />
+
+        <div v-if="mode === 'quick' && quickRunCount" class="quick-run-bar">
+          <span>{{ quickRunCount }} 个任务运行中</span>
+          <button class="mini-btn" @click="cancelAllRuns">全部停止</button>
+        </div>
 
         <Composer
           v-if="mode === 'workbench' || !(activeQuickGroup && activeQuickGroup.kind === 'image')"
@@ -2548,7 +2738,6 @@ function onConfigSaved() {
           :models="models"
           :defaults="defaults"
           :cwd-label="activeCwdLabel"
-          :engine="engine"
           :rpc-status="rpcStatus"
           :running="running"
           :send-key-mode="sendKeyMode"
@@ -2557,7 +2746,11 @@ function onConfigSaved() {
           :active-risk-summary="riskSummaryText"
           :quick-mode="mode === 'quick'"
           :quick-kind="activeQuickGroup ? activeQuickGroup.kind : 'chat'"
-          :target-lang="activeQuickGroup ? (activeQuickGroup.targetLang || '中英互译') : '中英互译'"
+          :quick-provider-name="quickProviderName"
+          :quick-model-name="quickModelName"
+          :quick-invalid="quickInvalid"
+          :quick-configured="quickConfigured"
+          :target-lang="activeQuickGroup ? (activeQuickGroup.targetLang || '') : '中英互译'"
           :pending-approval="mode === 'workbench' ? approvalCurrent : null"
           :can-steer="mode === 'workbench' && piCapabilities.ok"
           :editing-message="editingMessage"
@@ -2574,7 +2767,8 @@ function onConfigSaved() {
           @toggle-send-key="toggleSendKey"
           @update-group="onQuickUpdateGroup"
           @pick-cwd="pickGroupCwd"
-          @open-group-settings="mode === 'quick' ? openSettingsTab('quick') : (activeGroup && openSettingsTab('groups', { editGroupId: activeGroup.id }))"
+          @open-group-settings="mode === 'quick' ? openQuickGroupSettings() : (activeGroup && openSettingsTab('groups', { editGroupId: activeGroup.id }))"
+          @open-quick-settings="openQuickGroupSettings"
           @set-target-lang="setQuickLang"
           @resolve-approval="resolveApproval"
           @cancel-edit="cancelEditing"
@@ -2588,16 +2782,16 @@ function onConfigSaved() {
           :size="activeQuickGroup.size || '1024x1024'"
           :n="activeQuickGroup.n || 1"
           :running="running"
-          :configured="quickConfigured && !!imageModelFor(activeQuickGroup, quickProvider)"
-          :provider-name="quickProvider ? quickProvider.name : ''"
-          :model-name="imageModelFor(activeQuickGroup, quickProvider)"
+          :configured="quickConfigured && !!quickModelName"
+          :provider-name="quickProviderName"
+          :model-name="quickModelName"
           :send-key-mode="sendKeyMode"
           :is-mac="isMac"
           @update:size="updateQuickImageOption('size', $event)"
           @update:n="updateQuickImageOption('n', $event)"
           @send="send"
           @cancel="cancel"
-          @open-settings="openSettingsTab('quick')"
+          @open-settings="openQuickGroupSettings"
         />
 
         <WorkbenchDrawer
@@ -2629,6 +2823,7 @@ function onConfigSaved() {
       :current-session-id="currentSession ? currentSession.id : ''"
       :confirm-delete-id="deleteConfirmId"
       :mode="mode"
+      :running-session-ids="runningSessionIds"
       @close="showHistory = false"
       @select="loadSession"
       @request-remove="requestDeleteSession"
