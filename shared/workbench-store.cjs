@@ -13,6 +13,24 @@ function isSafeId(id) {
   return SESSION_ID_RE.test(String(id || ''))
 }
 
+function collectImagePaths(s) {
+  if (!s || !Array.isArray(s.messages)) return []
+  const out = []
+  const seen = new Set()
+  const push = p => {
+    if (typeof p === 'string' && p.trim() && !seen.has(p)) {
+      seen.add(p)
+      out.push(p)
+    }
+  }
+  for (const m of s.messages) {
+    if (!m) continue
+    if (Array.isArray(m.imagePaths)) for (const p of m.imagePaths) push(p)
+    if (Array.isArray(m.images)) for (const img of m.images) push(img && img.path)
+  }
+  return out
+}
+
 function entryOf(s) {
   return {
     id: s.id,
@@ -22,6 +40,7 @@ function entryOf(s) {
     mode: 'workbench',
     kind: s.kind || '',
     piSessionId: s.piSessionId || '',
+    imagePaths: collectImagePaths(s),
     usage: s.usage || null,
     createdAt: s.createdAt || 0,
     updatedAt: s.updatedAt || 0,
@@ -47,17 +66,36 @@ function createWorkbenchStore(options) {
     }
   }
 
+  let _indexCache = null
+  let _indexMtime = -1
+
   function readIndex() {
     try {
+      const st = fs.statSync(indexFile)
+      if (_indexCache && _indexMtime === st.mtimeMs) return _indexCache.slice()
       const arr = JSON.parse(fs.readFileSync(indexFile, 'utf8'))
-      return Array.isArray(arr) ? arr.filter(e => e && isSafeId(e.id)) : []
+      const valid = Array.isArray(arr) ? arr.filter(e => e && isSafeId(e.id)) : []
+      _indexCache = valid
+      _indexMtime = st.mtimeMs
+      return valid.slice()
     } catch (_) {
+      _indexCache = null
+      _indexMtime = -1
       return []
     }
   }
 
   function writeIndex(list) {
-    return localStore.writeJsonAtomic(indexFile, list.slice(0, MAX_INDEX_ENTRIES), { pretty: false, mode: 0o600 })
+    const next = list.slice(0, MAX_INDEX_ENTRIES)
+    const ok = localStore.writeJsonAtomic(indexFile, next, { pretty: false, mode: 0o600 })
+    if (ok) {
+      _indexCache = next.slice()
+      try { _indexMtime = fs.statSync(indexFile).mtimeMs } catch (_) { _indexMtime = -1 }
+    } else {
+      _indexCache = null
+      _indexMtime = -1
+    }
+    return ok
   }
 
   function list() {
@@ -115,6 +153,7 @@ function createWorkbenchStore(options) {
         if (Array.isArray(last.tools)) {
           for (const t of last.tools) { if (t) { t.args = TRIM_MARK; t.result = TRIM_MARK } }
         }
+        bytes = Buffer.byteLength(JSON.stringify(out), 'utf8')
       }
     }
     // 兜底：图片 Base64 只用于当前渲染，落盘前剥离，仍超限则拒绝写入
@@ -193,13 +232,15 @@ function createWorkbenchStore(options) {
       paths.add(sessionPath(s.id))
       paths.add(recoveryPath(s.id))
     }
-    // 解析失败的恢复副本也一并清理
-    try {
-      for (const f of fs.readdirSync(recoveryDir)) {
-        const id = f.slice(0, -5)
-        if (f.endsWith('.json') && isSafeId(id)) paths.add(path.join(recoveryDir, f))
-      }
-    } catch (_) {}
+    // 索引失步或解析失败的孤儿主文件 / 恢复副本也一并清理
+    for (const dir of [sessionDir, recoveryDir]) {
+      try {
+        for (const f of fs.readdirSync(dir)) {
+          const id = f.slice(0, -5)
+          if (f.endsWith('.json') && isSafeId(id)) paths.add(path.join(dir, f))
+        }
+      } catch (_) {}
+    }
     let removed = 0
     for (const p of paths) {
       try {

@@ -12,11 +12,29 @@ const DEFAULT_IMAGE_MAX_AGE_MS = 30 * 24 * 3600 * 1000
 const DEFAULT_MAX_IMAGE_TOTAL_BYTES = 200 * 1024 * 1024
 const CACHE_KEY_RE = /^[a-z0-9_-]{1,40}$/i
 const ALLOWED_IMAGE_EXTS = new Set(['png', 'jpg', 'webp', 'gif', 'bmp', 'svg', 'avif'])
-const FORBIDDEN_LOCAL_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+const PROVIDER_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/i
+const FORBIDDEN_IDS = new Set(['__proto__', 'constructor', 'prototype'])
+
+function originOf(url) {
+  try { return new URL(String(url || '')).origin } catch (_) { return '' }
+}
+
+function keyKind(value) {
+  if (typeof value !== 'string' || !value) return 'none'
+  if (value.startsWith('!')) return 'command'
+  if (/^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$/.test(value)) return 'env'
+  return 'literal'
+}
+
+function isValidProviderId(id, maxLen = 64) {
+  const s = String(id || '')
+  if (!s || s.length > maxLen) return false
+  return PROVIDER_ID_RE.test(s) && !FORBIDDEN_IDS.has(s.toLowerCase())
+}
 
 function isSafeLocalKey(key) {
   const k = String(key || '')
-  return !!(k && !FORBIDDEN_LOCAL_KEYS.has(k))
+  return !!(k && !FORBIDDEN_IDS.has(k.toLowerCase()))
 }
 
 function estimateBase64Bytes(b64) {
@@ -276,18 +294,6 @@ function createLocalStore(options = {}) {
     }
   }
 
-  function clearCache() {
-    let removed = 0
-    try {
-      if (!fs.existsSync(cacheDir)) return 0
-      for (const name of fs.readdirSync(cacheDir)) {
-        if (!name.endsWith('.json')) continue
-        try { fs.unlinkSync(path.join(cacheDir, name)); removed++ } catch (_) {}
-      }
-    } catch (_) {}
-    return removed
-  }
-
   function loadConfig() {
     try {
       const st = fs.statSync(configFile)
@@ -404,41 +410,48 @@ function createLocalStore(options = {}) {
     return true
   }
 
+  function planImageCleanup(entries, protect, ts) {
+    const expired = []
+    const kept = []
+    for (const item of entries) {
+      const isProtected = protect && normalizeForCompare(item.path) === protect
+      if (!isProtected && imageMaxAgeMs > 0 && ts - item.mtimeMs > imageMaxAgeMs) {
+        expired.push(item.path)
+      } else {
+        kept.push({ ...item, isProtected })
+      }
+    }
+    const overflow = []
+    if (maxImageTotalBytes > 0) {
+      let totalBytes = kept.reduce((sum, item) => sum + item.size, 0)
+      if (totalBytes > maxImageTotalBytes) {
+        kept.sort((a, b) => (a.mtimeMs - b.mtimeMs) || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+        for (const item of kept) {
+          if (totalBytes <= maxImageTotalBytes) break
+          if (item.isProtected) continue
+          overflow.push(item.path)
+          totalBytes -= item.size
+        }
+      }
+    }
+    return [...expired, ...overflow]
+  }
+
   function cleanupImages(opts = {}) {
     try {
       if (!fs.existsSync(imageDir)) return 0
       const protect = opts && opts.protect ? normalizeForCompare(opts.protect) : ''
-      const ts = now()
-      let removed = 0
-      const kept = []
+      const entries = []
       for (const f of fs.readdirSync(imageDir)) {
         const p = path.join(imageDir, f)
         try {
           const st = fs.lstatSync(p)
-          if (st.isSymbolicLink() || !st.isFile()) continue
-          const isProtected = protect && normalizeForCompare(p) === protect
-          if (!isProtected && imageMaxAgeMs > 0 && ts - st.mtimeMs > imageMaxAgeMs) {
-            fs.unlinkSync(p)
-            removed++
-            continue
-          }
-          kept.push({ path: p, size: st.size, mtimeMs: st.mtimeMs, isProtected })
+          if (!st.isSymbolicLink() && st.isFile()) entries.push({ path: p, size: st.size, mtimeMs: st.mtimeMs })
         } catch (_) {}
       }
-      if (maxImageTotalBytes > 0) {
-        let totalBytes = kept.reduce((sum, item) => sum + item.size, 0)
-        if (totalBytes > maxImageTotalBytes) {
-          kept.sort((a, b) => (a.mtimeMs - b.mtimeMs) || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
-          for (const item of kept) {
-            if (totalBytes <= maxImageTotalBytes) break
-            if (item.isProtected) continue
-            try {
-              fs.unlinkSync(item.path)
-              totalBytes -= item.size
-              removed++
-            } catch (_) {}
-          }
-        }
+      let removed = 0
+      for (const p of planImageCleanup(entries, protect, now())) {
+        try { fs.unlinkSync(p); removed++ } catch (_) {}
       }
       return removed
     } catch (_) {
@@ -450,38 +463,17 @@ function createLocalStore(options = {}) {
     try {
       try { await fsp.access(imageDir) } catch (_) { return 0 }
       const protect = opts && opts.protect ? normalizeForCompare(opts.protect) : ''
-      const ts = now()
-      let removed = 0
-      const kept = []
-      const files = await fsp.readdir(imageDir)
-      for (const f of files) {
+      const entries = []
+      for (const f of await fsp.readdir(imageDir)) {
         const p = path.join(imageDir, f)
         try {
           const st = await fsp.lstat(p)
-          if (st.isSymbolicLink() || !st.isFile()) continue
-          const isProtected = protect && normalizeForCompare(p) === protect
-          if (!isProtected && imageMaxAgeMs > 0 && ts - st.mtimeMs > imageMaxAgeMs) {
-            await fsp.unlink(p)
-            removed++
-            continue
-          }
-          kept.push({ path: p, size: st.size, mtimeMs: st.mtimeMs, isProtected })
+          if (!st.isSymbolicLink() && st.isFile()) entries.push({ path: p, size: st.size, mtimeMs: st.mtimeMs })
         } catch (_) {}
       }
-      if (maxImageTotalBytes > 0) {
-        let totalBytes = kept.reduce((sum, item) => sum + item.size, 0)
-        if (totalBytes > maxImageTotalBytes) {
-          kept.sort((a, b) => (a.mtimeMs - b.mtimeMs) || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
-          for (const item of kept) {
-            if (totalBytes <= maxImageTotalBytes) break
-            if (item.isProtected) continue
-            try {
-              await fsp.unlink(item.path)
-              totalBytes -= item.size
-              removed++
-            } catch (_) {}
-          }
-        }
+      let removed = 0
+      for (const p of planImageCleanup(entries, protect, now())) {
+        try { await fsp.unlink(p); removed++ } catch (_) {}
       }
       return removed
     } catch (_) {
@@ -581,7 +573,6 @@ function createLocalStore(options = {}) {
     readCacheMetaAsync,
     writeCache,
     removeCache,
-    clearCache,
     loadConfig,
     loadConfigAsync,
     saveConfig,
@@ -615,4 +606,7 @@ module.exports = {
   writeJsonAtomic,
   estimateBase64Bytes,
   measureUsage,
+  originOf,
+  keyKind,
+  isValidProviderId,
 }

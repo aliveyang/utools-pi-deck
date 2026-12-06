@@ -423,7 +423,6 @@ defineExpose({ clearEditing, openGroupById, isDirty })
 .qs-head { display: flex; align-items: baseline; gap: 8px; }
 .qs-title { font-size: 12.5px; font-weight: 500; color: var(--ink); }
 .qs-sub { font-size: 10.5px; color: var(--ink-3); }
-.spacer { flex: 1; }
 .qs-default-row { display: flex; align-items: center; gap: 8px; }
 .qs-default-label { font-size: 10.5px; color: var(--ink-3); }
 .qs-default-select {
@@ -438,7 +437,6 @@ defineExpose({ clearEditing, openGroupById, isDirty })
 .prov-badge.def { border-color: var(--accent); color: var(--accent); }
 .prov-url { color: var(--ink-3); font-family: var(--mono); font-size: 10px; max-width: 160px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .prov-model { color: var(--ink-3); font-size: 10px; max-width: 100px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.mini-btn.danger { color: var(--danger); }
 .prov-form { border: 1px solid var(--line-2); border-radius: 7px; padding: 10px; display: flex; flex-direction: column; gap: 8px; background: var(--surface); }
 .form-row { display: flex; gap: 10px; flex-wrap: wrap; }
 .form-row > label { flex: 1 1 160px; min-width: 0; display: flex; flex-direction: column; gap: 4px; font-size: 10.5px; color: var(--ink-3); }

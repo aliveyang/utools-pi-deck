@@ -133,6 +133,20 @@ describe('workbench-store', () => {
     expect(Buffer.byteLength(JSON.stringify(full), 'utf8')).toBeLessThanOrEqual(16 * 1024 * 1024)
   })
 
+  it('末条文本裁剪后已满足预算时不再误剥离图片 dataUrl', () => {
+    const imgUrl = 'data:image/png;base64,iVBORw0KGgo='
+    const msgs = [
+      {
+        role: 'assistant',
+        text: 'y'.repeat(17 * 1024 * 1024),
+        images: [{ path: '/tmp/a.png', dataUrl: imgUrl }],
+      },
+    ]
+    expect(store.save(session('s-imgkeep1', { messages: msgs }))).toBe(true)
+    const full = store.get('s-imgkeep1')
+    expect(full.messages[0].images[0].dataUrl).toBe(imgUrl)
+  })
+
   it('索引文件损坏时返回空列表而非抛错', () => {
     fs.mkdirSync(dir, { recursive: true })
     fs.writeFileSync(path.join(dir, 'index.json'), '{bad')

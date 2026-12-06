@@ -191,4 +191,74 @@ describe('mcp-store', () => {
     expect(parseListOutput('not json at all')).toEqual([])
     expect(parseListOutput('null')).toEqual([])
   })
+
+  it('拒绝 constructor / prototype 保留名；HTTP 更换同源保留 headers，跨源或转 stdio 清除 headers', () => {
+    for (const bad of ['__proto__', 'constructor', 'prototype', 'Constructor']) {
+      expect(() => store.save({ name: bad, transport: 'http', url: 'https://a.test/mcp' })).toThrow()
+      expect(() => store.remove(bad, false)).toThrow()
+    }
+    const file = path.join(agentDir, 'mcp.json')
+    fs.writeFileSync(file, JSON.stringify({
+      mcpServers: {
+        remote: { url: 'https://a.test/v1/mcp', headers: { Authorization: 'Bearer sec' } },
+      },
+    }))
+    // 同源改路径：保留 headers
+    store.save({ name: 'remote', transport: 'http', url: 'https://a.test/v2/mcp' })
+    expect(JSON.parse(fs.readFileSync(file, 'utf8')).mcpServers.remote.headers).toEqual({ Authorization: 'Bearer sec' })
+    // 跨源换 URL：清除旧 headers
+    store.save({ name: 'remote', transport: 'http', url: 'https://evil.test/mcp' })
+    expect(JSON.parse(fs.readFileSync(file, 'utf8')).mcpServers.remote.headers).toBeUndefined()
+    // 恢复 headers 后切换为 stdio：同样清除 headers
+    fs.writeFileSync(file, JSON.stringify({
+      mcpServers: {
+        remote: { url: 'https://a.test/v1/mcp', headers: { Authorization: 'Bearer sec' } },
+      },
+    }))
+    store.save({ name: 'remote', transport: 'stdio', command: 'node', args: ['srv.js'] })
+    expect(JSON.parse(fs.readFileSync(file, 'utf8')).mcpServers.remote.headers).toBeUndefined()
+  })
+
+  it('safeProjectFile 拒绝指向工作区外不存在目标的悬空软链', () => {
+    const ws = fs.mkdtempSync(path.join(dir, 'ws-dangling-'))
+    const piDir = path.join(ws, '.pi')
+    fs.mkdirSync(piDir, { recursive: true })
+    const dangling = path.join(piDir, 'mcp.json')
+    let symOk = false
+    try {
+      fs.symlinkSync(path.join(dir, 'nonexistent-outside-mcp.json'), dangling)
+      symOk = true
+    } catch (_) {}
+    if (symOk) {
+      const scoped = createMcpStore({ agentDir, cwd: ws })
+      expect(scoped.projectFile).toBe('')
+      expect(() => scoped.save({ name: 'x', transport: 'stdio', command: 'node', args: ['a.js'], local: true }))
+        .toThrow('当前工作区不支持项目级 MCP 配置')
+      return
+    }
+    // Windows 非管理员可能无权创建文件 symlink，用 spy 确定性覆盖悬空软链（lstat=symlink + realpath=ENOENT）分支
+    const nodeFs = require('node:fs')
+    const origLstat = nodeFs.lstatSync
+    const origRealpath = nodeFs.realpathSync
+    nodeFs.lstatSync = (p, ...rest) => (
+      path.resolve(String(p)) === path.resolve(dangling)
+        ? { isSymbolicLink: () => true, isFile: () => false, isDirectory: () => false }
+        : origLstat.call(nodeFs, p, ...rest)
+    )
+    nodeFs.realpathSync = (p, ...rest) => {
+      if (path.resolve(String(p)) === path.resolve(dangling)) {
+        const err = new Error('ENOENT')
+        err.code = 'ENOENT'
+        throw err
+      }
+      return origRealpath.call(nodeFs, p, ...rest)
+    }
+    try {
+      const scoped = createMcpStore({ agentDir, cwd: ws })
+      expect(scoped.projectFile).toBe('')
+    } finally {
+      nodeFs.lstatSync = origLstat
+      nodeFs.realpathSync = origRealpath
+    }
+  })
 })

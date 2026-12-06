@@ -434,7 +434,7 @@ describe('preload.js 安全边界契约', () => {
       runnerRunSpy: opts => { captured = opts; return { cancel: () => {}, mode: 'json' } },
     })
     expect(bridge.pickFolder()).toBeTruthy()
-    for (const tool of [{ list: ['read', 'bash'] }, { list: ['write'] }, { list: [], mcp: 'all' }, { list: [], mcp: 'servers', mcpServers: 'github' }]) {
+    for (const tool of [{ list: ['read', 'bash'] }, { list: ['write'] }, { list: [], mcp: 'all' }, { list: [], mcp: 'servers', mcpServers: 'github' }, { list: ['read'], ext: true }, { list: ['read'], trust: true }]) {
       expect(() => bridge.run({ cwd: ws, prompt: 'hi', tool }, {})).toThrow('审批门扩展缺失')
       expect(captured).toBeNull()
     }
@@ -536,29 +536,37 @@ describe('preload.js 安全边界契约', () => {
 
   it('审批响应从 [tool:...] 标记补全审计工具名', async () => {
     const bridge = loadPreloadWithMocks({ localRoot, tempRoot, rpcEngineStub: { respondUi: () => true } })
-    expect(bridge.respondExtensionUi('ui-1', {}, {
-      title: '[tool:bash] 允许执行 bash？', decision: '允许本次', sessionId: 's-1', cwd: '',
+    expect(bridge.respondExtensionUi('ui-1', { value: '允许本次' }, {
+      title: '[tool:bash] 允许执行 bash？', decision: '伪造值', sessionId: 's-1', cwd: '',
     })).toBe(true)
     const rows = await bridge.auditTailAsync(5)
     const rec = rows.find(r => r.type === 'approval')
     expect(rec).toMatchObject({ tool: 'bash', title: '允许执行 bash？', decision: '允许本次' })
   })
 
-  it('审批审计以 rpc-engine 的原始请求为准，忽略渲染层伪造的工具名', async () => {
+  it('审批审计以 rpc-engine 的原始请求与实际 payload 为准，忽略渲染层伪造工具名与决策', async () => {
     const bridge = loadPreloadWithMocks({
       localRoot,
       tempRoot,
       rpcEngineStub: {
         respondUi: () => true,
-        peekUiRequest: () => ({ toolName: 'bash', title: '[tool:bash] 允许执行 bash？ rm -rf x' }),
+        // 真实运行时 pi 下发的 select 请求无 toolName 字段，仅靠 title 内 [tool:...] 标记识别
+        peekUiRequest: () => ({ title: '[tool:bash] 允许执行 bash？ rm -rf x' }),
       },
     })
-    expect(bridge.respondExtensionUi('ui-2', {}, {
-      tool: 'read', title: '允许执行 read？', decision: '拒绝', sessionId: 's-2', cwd: '',
+    expect(bridge.respondExtensionUi('ui-2', { cancelled: true }, {
+      tool: 'read', title: '允许执行 read？', decision: '允许本会话', sessionId: 's-2', cwd: '',
     })).toBe(true)
     const rows = await bridge.auditTailAsync(5)
     const rec = rows.find(r => r.type === 'approval')
     expect(rec).toMatchObject({ tool: 'bash', title: '允许执行 bash？ rm -rf x', decision: '拒绝' })
+  })
+
+  it('quickSaveImageAs 拒绝 SVG 与超过 20MB 估算体积的 base64 输入', () => {
+    const bridge = loadPreloadWithMocks({ localRoot, tempRoot })
+    expect(bridge.quickSaveImageAs('data:image/svg+xml;base64,PHN2Zy8+')).toMatchObject({ ok: false, error: '不支持的图片格式' })
+    const oversized = 'data:image/png;base64,' + 'A'.repeat(28 * 1024 * 1024)
+    expect(bridge.quickSaveImageAs(oversized)).toMatchObject({ ok: false, error: '图片为空或超过 20MB' })
   })
 
   it('本机状态白名单放行迁移标记；storageUsageAsync 返回分级占用', async () => {

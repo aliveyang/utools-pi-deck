@@ -281,9 +281,10 @@ function createRunner(deps = {}) {
     try {
       const { node } = core.resolvePi()
       const args = core.buildArgs(safeOpts)
+      const subTools = core.subagentToolsFor ? core.subagentToolsFor(safeOpts.tool).join(',') : ''
       child = spawn(node, args, {
         cwd: core.effectiveCwd(safeOpts.cwd),
-        env: { ...process.env },
+        env: { ...process.env, PIDECK_SUBAGENT_TOOLS: subTools },
         windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
       })
@@ -364,7 +365,10 @@ function createRunner(deps = {}) {
         cancel: () => {
           item.canceled = true
           const i = queue.indexOf(item)
-          if (i >= 0) queue.splice(i, 1)
+          if (i >= 0) {
+            queue.splice(i, 1)
+            pumpQueuedPositions()
+          }
           if (item.handle && item.handle.cancel) { try { item.handle.cancel() } catch (_) {} }
           return true
         },

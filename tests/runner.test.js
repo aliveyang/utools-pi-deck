@@ -242,18 +242,25 @@ describe('runner 审计与工具判定', () => {
       const r1 = runner.run({ ...base, sessionId: 'pideck-q001' }, handlers(1))
       const r2 = runner.run({ ...base, sessionId: 'pideck-q002' }, handlers(2))
       const r3 = runner.run({ ...base, sessionId: 'pideck-q003' }, handlers(3))
+      const r4 = runner.run({ ...base, sessionId: 'pideck-q004' }, handlers(4))
       expect(children).toHaveLength(2)
       expect(r1.queued).toBe(false)
       expect(r2.queued).toBe(false)
       expect(r3.queued).toBe(true)
       expect(r3.position).toBe(1)
+      expect(r4.queued).toBe(true)
+      expect(r4.position).toBe(2)
       expect(events).toContainEqual(['queue', 3, 1])
 
-      // 释放一个 slot → 第三个任务自动启动
+      // 取消队首 r3 后，r4 的排队序号立即前移为 1
+      expect(r3.cancel()).toBe(true)
+      expect(events).toContainEqual(['queue', 4, 1])
+
+      // 释放一个 slot → r4 自动启动
       children[0].stdout.emit('data', Buffer.from('x'))
       expect(children).toHaveLength(3)
       expect(events).toContainEqual(['done', 1, false])
-      expect(events).toContainEqual(['start', 3])
+      expect(events).toContainEqual(['start', 4])
 
       // 全部停止：两个活跃任务都以 aborted 收口
       expect(runner.stopAll()).toBe(true)

@@ -5,6 +5,11 @@ const path = require('node:path')
 const localStore = require('./local-store.cjs')
 
 const NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/i
+const FORBIDDEN_NAMES = new Set(['__proto__', 'constructor', 'prototype'])
+function isValidName(name) {
+  const s = String(name || '')
+  return NAME_RE.test(s) && !FORBIDDEN_NAMES.has(s.toLowerCase())
+}
 
 // stdio 服务器只允许经已知启动器（包管理器 / 解释器 / 容器）拉起，不直接写入 shell 或任意程序；
 // 其他程序仍可手动写入 mcp.json（列表照常展示）。
@@ -162,9 +167,18 @@ function createMcpStore(options) {
     } catch (_) {}
     const file = path.join(useDir, 'mcp.json')
     try {
-      const realFile = fs.realpathSync(file)
-      if (!localStore.isPathWithinRoot(realFile, realCwd)) return ''
-    } catch (_) {}
+      const lst = fs.lstatSync(file)
+      if (lst.isSymbolicLink()) {
+        // 悬空软链（realpathSync 抛 ENOENT）或指向工作区外的软链一律拒绝，绝不放行回退外层 catch
+        let realFile = ''
+        try { realFile = fs.realpathSync(file) } catch (_) { return '' }
+        if (!localStore.isPathWithinRoot(realFile, realCwd)) return ''
+        return realFile
+      }
+      if (!lst.isFile()) return ''
+    } catch (e) {
+      if (!e || e.code !== 'ENOENT') return ''
+    }
     return file
   }
 
@@ -181,9 +195,9 @@ function createMcpStore(options) {
   function serverMap(file) {
     const data = readObject(file)
     const servers = (data.mcpServers && typeof data.mcpServers === 'object') ? data.mcpServers : {}
-    const out = {}
+    const out = Object.create(null)
     for (const [name, cfg] of Object.entries(servers)) {
-      if (!NAME_RE.test(name) || !cfg || typeof cfg !== 'object') continue
+      if (!isValidName(name) || !cfg || typeof cfg !== 'object') continue
       out[name] = cfg
     }
     return { data, servers: out }
@@ -222,12 +236,14 @@ function createMcpStore(options) {
   function save(input) {
     const req = (input && typeof input === 'object') ? input : {}
     const name = String(req.name || '').trim()
-    if (!NAME_RE.test(name)) throw new Error('服务名不合法（字母、数字、横线、下划线）')
+    if (!isValidName(name)) throw new Error('服务名不合法（字母、数字、横线、下划线）')
     const local = req.local === true
     const file = local ? safeProjectFile() : globalFile
     if (!file) throw new Error(local ? '当前工作区不支持项目级 MCP 配置' : '未找到 pi 配置目录')
     const parsed = serverMap(file)
-    const prev = (parsed.servers[name] && typeof parsed.servers[name] === 'object') ? { ...parsed.servers[name] } : {}
+    const prev = (Object.prototype.hasOwnProperty.call(parsed.servers, name) && parsed.servers[name] && typeof parsed.servers[name] === 'object')
+      ? { ...parsed.servers[name] }
+      : {}
     const next = { ...prev }
     delete next.url
     delete next.command
@@ -236,8 +252,13 @@ function createMcpStore(options) {
       delete next.env
       const url = localStore.isAllowedExternalUrl(req.url)
       if (!url) throw new Error('MCP HTTP 地址必须是合法 http(s) URL')
+      // 更换 HTTP 端点 origin（协议 / 域名 / 端口）时清除旧 headers，避免原认证头泄漏到新地址
+      if (prev.url && localStore.originOf(prev.url) !== localStore.originOf(url)) {
+        delete next.headers
+      }
       next.url = url
     } else {
+      delete next.headers
       const command = String(req.command || '').trim()
       if (!command || /[\r\n\0]/.test(command) || command.length > 500) {
         throw new Error('stdio 命令不能为空且不能包含换行')
@@ -282,11 +303,11 @@ function createMcpStore(options) {
 
   function remove(name, local) {
     const id = String(name || '').trim()
-    if (!NAME_RE.test(id)) throw new Error('服务名不合法')
+    if (!isValidName(id)) throw new Error('服务名不合法')
     const file = local === true ? safeProjectFile() : globalFile
     if (!file) throw new Error('未找到 MCP 配置文件')
     const parsed = serverMap(file)
-    if (!parsed.servers[id]) return false
+    if (!Object.prototype.hasOwnProperty.call(parsed.servers, id)) return false
     delete parsed.data.mcpServers[id]
     if (!localStore.writeJsonAtomic(file, parsed.data, { pretty: true, mode: 0o600 })) {
       throw new Error('写入 MCP 配置失败')

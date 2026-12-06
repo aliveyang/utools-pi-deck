@@ -22,7 +22,7 @@ async function loadAudit() {
 
 const auditVisible = computed(() =>
   auditRiskOnly.value
-    ? auditRows.value.filter(r => r.risk || r.type === 'perm' || r.type === 'data')
+    ? auditRows.value.filter(isAuditRisk)
     : auditRows.value)
 
 const auditStats = computed(() => {
@@ -45,12 +45,14 @@ function auditKind(r) {
   if (r.type === 'tool') return (r.tool && r.tool.name) || 'tool'
   if (r.type === 'run') return '对话'
   if (r.type === 'perm') return '权限'
+  if (r.type === 'approval') return '审批'
+  if (r.type === 'extension') return '扩展'
   if (r.type === 'data') return '数据'
   if (r.type === 'config') return '配置'
   return r.type || ''
 }
 function isAuditRisk(r) {
-  return !!(r.risk || r.type === 'perm' || r.type === 'data')
+  return !!(r.risk || r.type === 'perm' || r.type === 'data' || r.type === 'approval' || r.type === 'extension')
 }
 
 async function exportAudit() {

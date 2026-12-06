@@ -6,6 +6,7 @@ import { read, write, remove, readLocal, writeLocal } from './storage.js'
 const IDX_KEY = 'pideck.sessions.idx'
 const ITEM_PREFIX = 'pideck.session.'
 const MAX_SESSION_BYTES = 850 * 1024   // 留足余量，避免触发 utools.db 单文档 1 MB 上限
+const MAX_QUICK_SESSIONS = 300         // 限制同步库快速会话条目数，防止索引文档逼近 1 MB 上限
 const TEXT_ENCODER = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null
 // 迁移标记属于本机状态：存本机 state.json（浏览器预览降级 localStorage），不进入同步库
 const WB_MIGRATED_KEY = 'pideck.wb.migrated.v1'
@@ -62,8 +63,9 @@ function jsonByteLength(obj) {
 }
 
 // 工作台会话以本机文件为事实源：写成功后清掉早期回退到同步库的副本与索引项，
-// 否则列表会同时命中 wbList 与索引，删除后也可能“复活”
+// 否则列表会同时命中 wbList 与索引，删除后也可能“复活”。迁移完成后新会话无需每次读同步库检查。
 function dropSyncCopy(id) {
+  try { if (readLocal(WB_MIGRATED_KEY, null) === '1') return } catch (_) {}
   const hasItem = !!read(itemKey(id), null)
   const idx = readIndex()
   const hasIdx = idx.some(e => e.id === id)
@@ -180,7 +182,9 @@ function stripMessages(s) {
     id: s.id, groupId: s.groupId, config: s.config || {}, title: s.title || '新对话',
     mode: s.mode === 'quick' ? 'quick' : 'workbench',
     kind: s.kind || '',
-    piSessionId: s.piSessionId || '', usage: s.usage || null,
+    piSessionId: s.piSessionId || '',
+    imagePaths: collectSessionImagePaths(s),
+    usage: s.usage || null,
     createdAt: s.createdAt || 0, updatedAt: s.updatedAt || 0,
   }
 }
@@ -228,10 +232,18 @@ function readIndex() {
 function writeIndex(idx) { write(IDX_KEY, idx) }
 
 function upsertIndex(entry) {
-  const idx = readIndex()
+  let idx = readIndex()
   const i = idx.findIndex(e => e.id === entry.id)
   if (i >= 0) idx[i] = { ...idx[i], ...entry }
   else idx.push(entry)
+  if (idx.length > MAX_QUICK_SESSIONS) {
+    idx.sort((a, b) => (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0))
+    const dropped = idx.slice(MAX_QUICK_SESSIONS)
+    idx = idx.slice(0, MAX_QUICK_SESSIONS)
+    for (const old of dropped) {
+      if (old && old.id && old.id !== entry.id) remove(itemKey(old.id))
+    }
+  }
   writeIndex(idx)
 }
 
@@ -303,7 +315,6 @@ export function createSession(groupId, config, opts) {
   if (mode === 'workbench' && bridge) {
     if (bridge.wbSave(session)) {
       unsavedWorkbench.delete(id)
-      dropSyncCopy(id)
     } else {
       // 本地主目录与 recovery 都不可写：仅保留内存副本，绝不回退同步库
       stashUnsavedWorkbench(session)
@@ -340,6 +351,7 @@ export function updateSession(id, patch) {
       mode,
       kind: next.kind || '',
       piSessionId: next.piSessionId,
+      imagePaths: collectSessionImagePaths(next),
     })
   }
   return next
@@ -378,6 +390,17 @@ export function collectSessionImagePaths(session) {
   return paths
 }
 
+function dedupeSessions(list) {
+  const seen = new Set()
+  return list.filter(s => {
+    const key = s && (s.id || s.piSessionId)
+    if (!key) return true
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+}
+
 export function clearAllSessions() {
   ensureWorkbenchMigrated()
   const idx = readIndex()
@@ -389,14 +412,7 @@ export function clearAllSessions() {
   const bridge = wbBridge()
   const wbIdx = bridge ? bridge.wbClear() : []
   // 同一会话可能既落过盘（wbIdx）又在后续更新失败时暂存（stashed），按 id 去重避免重复计数
-  const seen = new Set()
-  return [...stashed, ...wbIdx, ...idx].filter(s => {
-    const key = s && (s.id || s.piSessionId)
-    if (!key) return true
-    if (seen.has(key)) return false
-    seen.add(key)
-    return true
-  })
+  return dedupeSessions([...stashed, ...wbIdx, ...idx])
 }
 
 // 按模式清空（快速历史与工作台转录分别提供清除入口）
@@ -418,8 +434,9 @@ export function clearSessionsByMode(mode) {
   }
   writeIndex(kept)
   if (target === 'workbench' && bridge) {
+    const stashed = [...unsavedWorkbench.values()]
     unsavedWorkbench.clear()
-    return [...bridge.wbClear(), ...removed]
+    return dedupeSessions([...stashed, ...bridge.wbClear(), ...removed])
   }
   return removed
 }

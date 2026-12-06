@@ -238,6 +238,7 @@ window.piBridge = {
   quickImage: () => Promise.resolve({ ok: false, error: 'dev 预览不支持生图' }),
   quickCancelImage: () => false,
   quickReadImage: () => '',
+  quickReadImageAsync: () => Promise.resolve(''),
   quickSaveImageAs: () => ({ ok: false, unsupported: true }),
   // 工作台本地会话：dev 预览用 localStorage 隔离模拟（不进入 pi）
   wbList: () => {
@@ -274,5 +275,5 @@ window.piBridge = {
     } catch (_) { return [] }
   },
   gitRepo: () => false,
-  gitSummary: () => ({ ok: false, notGit: true }),
+  gitSummary: () => Promise.resolve({ ok: false, notGit: true }),
 }

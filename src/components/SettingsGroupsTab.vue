@@ -483,12 +483,6 @@ defineExpose({ openGroupById, clearEditing, isDirty })
   margin-left: auto; font-size: 10.5px; padding: 1px 6px; border-radius: 4px;
   background: var(--accent-soft); color: var(--accent);
 }
-.seg-row { display: flex; align-items: center; gap: 10px; }
-.seg-name { font-size: 12px; color: var(--ink); min-width: 32px; }
-.seg { display: flex; gap: 2px; background: var(--surface); border-radius: 6px; padding: 2px; }
-.seg button { height: 22px; padding: 0 9px; border-radius: 4px; font-size: 11px; color: var(--ink-2); }
-.seg button:hover { color: var(--ink); }
-.seg button.on { background: var(--raised); color: var(--ink); box-shadow: 0 1px 2px rgba(0, 0, 0, .07); }
 .group-form .switch-row {
   flex-direction: row; align-items: center; justify-content: space-between;
   gap: 12px; padding: 4px 0; cursor: pointer;

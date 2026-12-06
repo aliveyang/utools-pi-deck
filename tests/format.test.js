@@ -75,4 +75,10 @@ describe('formatText 渲染规则', () => {
     expect(formatText('')).toBe('')
     expect(formatText(null)).toBe('')
   })
+
+  it('链接 URL 中的 ** 不被加粗规则破坏', () => {
+    const out = formatText('[doc](https://example.com/**a**/**b**)')
+    expect(out).toBe('<a href="https://example.com/**a**/**b**" class="md-link" rel="noopener">doc</a>')
+    expect(out).not.toContain('<strong>')
+  })
 })

@@ -12,95 +12,22 @@ function loadShared(name, recordErr) {
 const core = loadShared('pi-core.cjs', true)
 const localStoreMod = loadShared('local-store.cjs', true)
 
-let _rpcEngineLoaded = false
-let _rpcEngine = null
-function getRpcEngine() {
-  if (!_rpcEngineLoaded) {
-    _rpcEngineLoaded = true
-    _rpcEngine = loadShared('rpc-engine.cjs')
-  }
-  return _rpcEngine
+const lazyShared = name => {
+  let loaded = false
+  let mod = null
+  const fn = () => (loaded ? mod : (loaded = true, mod = loadShared(name)))
+  fn.peek = () => mod
+  return fn
 }
-
-let _auditLoaded = false
-let _auditMod = null
-function getAuditMod() {
-  if (!_auditLoaded) {
-    _auditLoaded = true
-    _auditMod = loadShared('audit.cjs')
-  }
-  return _auditMod
-}
-
-let _configLoaded = false
-let _configCore = null
-function getConfigCore() {
-  if (!_configLoaded) {
-    _configLoaded = true
-    _configCore = loadShared('config.cjs')
-  }
-  return _configCore
-}
-
-let _runnerLoaded = false
-let _runnerMod = null
-function getRunnerMod() {
-  if (!_runnerLoaded) {
-    _runnerLoaded = true
-    _runnerMod = loadShared('runner.cjs')
-  }
-  return _runnerMod
-}
-
-let _quickConfigLoaded = false
-let _quickConfigMod = null
-function getQuickConfigMod() {
-  if (!_quickConfigLoaded) {
-    _quickConfigLoaded = true
-    _quickConfigMod = loadShared('quick-config.cjs')
-  }
-  return _quickConfigMod
-}
-
-let _quickApiLoaded = false
-let _quickApiMod = null
-function getQuickApiMod() {
-  if (!_quickApiLoaded) {
-    _quickApiLoaded = true
-    _quickApiMod = loadShared('quick-api.cjs')
-  }
-  return _quickApiMod
-}
-
-let _wbStoreLoaded = false
-let _wbStoreMod = null
-function getWbStoreMod() {
-  if (!_wbStoreLoaded) {
-    _wbStoreLoaded = true
-    _wbStoreMod = loadShared('workbench-store.cjs')
-  }
-  return _wbStoreMod
-}
-
-let _mcpStoreLoaded = false
-let _mcpStoreMod = null
-function getMcpStoreMod() {
-  if (!_mcpStoreLoaded) {
-    _mcpStoreLoaded = true
-    _mcpStoreMod = loadShared('mcp-store.cjs')
-  }
-  return _mcpStoreMod
-}
-
-let _gitToolsLoaded = false
-let _gitToolsMod = null
-function getGitToolsMod() {
-  if (!_gitToolsLoaded) {
-    _gitToolsLoaded = true
-    _gitToolsMod = loadShared('git-tools.cjs')
-  }
-  return _gitToolsMod
-}
+const getRpcEngine = lazyShared('rpc-engine.cjs')
+const getAuditMod = lazyShared('audit.cjs')
+const getConfigCore = lazyShared('config.cjs')
+const getRunnerMod = lazyShared('runner.cjs')
+const getQuickConfigMod = lazyShared('quick-config.cjs')
+const getQuickApiMod = lazyShared('quick-api.cjs')
+const getWbStoreMod = lazyShared('workbench-store.cjs')
+const getMcpStoreMod = lazyShared('mcp-store.cjs')
+const getGitToolsMod = lazyShared('git-tools.cjs')
 
 const fs = require('node:fs')
 const path = require('node:path')
@@ -174,6 +101,7 @@ if (!core || !localStoreMod) {
     quickImage: () => Promise.resolve({ ok: false, error: 'quick 模块加载失败' }),
     quickCancelImage: () => false,
     quickReadImage: () => '',
+    quickReadImageAsync: () => Promise.resolve(''),
     quickSaveImageAs: () => ({ ok: false, error: 'quick 模块加载失败' }),
     wbList: () => [],
     wbGet: () => null,
@@ -181,7 +109,7 @@ if (!core || !localStoreMod) {
     wbRemove: () => null,
     wbClear: () => [],
     gitRepo: () => false,
-    gitSummary: () => ({ ok: false, notGit: true }),
+    gitSummary: () => Promise.resolve({ ok: false, notGit: true }),
   }
 } else {
   boot()
@@ -333,13 +261,14 @@ function boot() {
     if (t.mcp === 'servers' && String(t.mcpServers || '').trim()) return true
     return !!t.ext
   }
-  // 审批门缺失时必须拒绝（fail-closed）：需要审批的权限 = 内置写 / 命令工具，或任何会引入 MCP 工具的开关
-  const APPROVAL_GATE_MISSING = '审批门扩展缺失，已阻止含写文件 / 执行命令 / MCP 权限的运行，请重新安装 PiDeck 后重试'
+  // 审批门缺失时必须拒绝（fail-closed）：需要审批的权限 = 内置写 / 命令工具、MCP、扩展或项目级信任开关
+  const APPROVAL_GATE_MISSING = '审批门扩展缺失，已阻止含写文件 / 执行命令 / MCP / 扩展权限的运行，请重新安装 PiDeck 后重试'
   function needsApprovalGate(tool) {
     const t = tool || {}
     if ((t.list || []).some(n => CHECKPOINT_TOOLS.has(n))) return true
     if (t.mcp === 'all') return true
     if (t.mcp === 'servers' && String(t.mcpServers || '').trim()) return true
+    if (t.ext || t.trust) return true
     return false
   }
   function getGitTools() {
@@ -398,35 +327,29 @@ function boot() {
   // 懒注入本机手动指定的 Node / pi CLI 路径覆盖（必须先通过严格校验）；未覆盖时校验并使用上次解析快路径缓存
   let _piConfigured = false
   let _piConfiguredAsyncPromise = null
-  function isValidCachedNodePath(nodePath, nodeVersion) {
+  function checkCachedNodeMeta(nodePath, nodeVersion) {
     const raw = typeof nodePath === 'string' ? nodePath.trim() : ''
     if (!raw || !core.isNodeExecutableName(raw)) return ''
     const m = /^v(\d+)\.(\d+)/.exec(String(nodeVersion || '').trim())
     if (!m) return ''
     const major = +m[1], minor = +m[2]
-    if (!(major > 22 || (major === 22 && minor >= 19))) return ''
+    return (major > 22 || (major === 22 && minor >= 19)) ? raw : ''
+  }
+  function isValidCachedNodePath(nodePath, nodeVersion) {
+    const raw = checkCachedNodeMeta(nodePath, nodeVersion)
+    if (!raw) return ''
     try {
       const real = fs.realpathSync(raw)
-      if (!core.isNodeExecutableName(real) || !fs.statSync(real).isFile()) return ''
-      return real
-    } catch (_) {
-      return ''
-    }
+      return (core.isNodeExecutableName(real) && fs.statSync(real).isFile()) ? real : ''
+    } catch (_) { return '' }
   }
   async function isValidCachedNodePathAsync(nodePath, nodeVersion) {
-    const raw = typeof nodePath === 'string' ? nodePath.trim() : ''
-    if (!raw || !core.isNodeExecutableName(raw)) return ''
-    const m = /^v(\d+)\.(\d+)/.exec(String(nodeVersion || '').trim())
-    if (!m) return ''
-    const major = +m[1], minor = +m[2]
-    if (!(major > 22 || (major === 22 && minor >= 19))) return ''
+    const raw = checkCachedNodeMeta(nodePath, nodeVersion)
+    if (!raw) return ''
     try {
       const real = await fs.promises.realpath(raw)
-      if (!core.isNodeExecutableName(real) || !(await fs.promises.stat(real)).isFile()) return ''
-      return real
-    } catch (_) {
-      return ''
-    }
+      return (core.isNodeExecutableName(real) && (await fs.promises.stat(real)).isFile()) ? real : ''
+    } catch (_) { return '' }
   }
   function applyPiConfig(cfg, resolvedCache) {
     let validNode = ''
@@ -535,17 +458,27 @@ function boot() {
     return result
   }
 
-  // 审批审计：工具名与标题优先取 rpc-engine 保存的原始 extension_ui_request，
-  // 渲染层传入的 meta 仅作后备，避免审计内容可被页面任意伪造。
+  // 审批审计：工具名与标题优先取 rpc-engine 保存的原始 extension_ui_request（含 [tool:...] 标记），
+  // 决定从实际下发给 pi 的 payload 推导，避免审计日志与实际放行/拒绝不一致。
   function approvalAuditFields(meta, request) {
     const m = (meta && typeof meta === 'object') ? meta : {}
     const req = (request && typeof request === 'object') ? request : {}
-    const rawTitle = String(req.title || req.message || m.title || '')
-    const tag = /\[tool:([A-Za-z0-9_.:-]{1,80})\]/.exec(rawTitle)
+    const reqTitle = String(req.title || req.message || '')
+    const reqTag = /\[tool:([A-Za-z0-9_.:-]{1,80})\]/.exec(reqTitle)
+    const rawTitle = reqTitle || String(m.title || '')
+    const tag = reqTag || /\[tool:([A-Za-z0-9_.:-]{1,80})\]/.exec(rawTitle)
     return {
-      tool: (String(req.toolName || '').trim() || String(m.tool || '').trim() || (tag ? tag[1] : '')).slice(0, 40),
+      tool: (String(req.toolName || '').trim() || (reqTag ? reqTag[1] : '') || String(m.tool || '').trim() || (tag ? tag[1] : '')).slice(0, 40),
       title: rawTitle.replace(/\[tool:[A-Za-z0-9_.:-]{1,80}\]\s*/g, '').trim().slice(0, 300),
     }
+  }
+  function deriveApprovalDecision(payload) {
+    const p = (payload && typeof payload === 'object') ? payload : null
+    if (!p) return '未知'
+    if (p.cancelled === true) return '拒绝'
+    if (typeof p.confirmed === 'boolean') return p.confirmed ? '允许' : '拒绝'
+    if (typeof p.value === 'string' && p.value.trim()) return p.value.trim().slice(0, 20)
+    return '未知'
   }
 
   let _runnerInstance = null
@@ -773,45 +706,7 @@ function boot() {
   }
 
   function filterAllowedSkillPaths(skillPaths, safeCwd) {
-    if (!Array.isArray(skillPaths) || !skillPaths.length) return []
-    const roots = [...(core.skillRoots ? core.skillRoots(safeCwd) : []), ...getApprovedSkillDirs()]
-    const realRoots = []
-    for (const r of roots) {
-      try { realRoots.push(fs.realpathSync(r)) } catch (_) {}
-    }
-    let discoveredDirs = null
-    const getDiscoveredDirs = () => {
-      if (discoveredDirs) return discoveredDirs
-      discoveredDirs = new Set()
-      if (core.listSkills) {
-        try {
-          for (const sk of (core.listSkills(safeCwd, getApprovedSkillDirs()) || [])) {
-            if (!sk || !sk.dir) continue
-            try {
-              const realSk = fs.realpathSync(sk.dir)
-              discoveredDirs.add(process.platform === 'win32' ? realSk.toLowerCase() : realSk)
-            } catch (_) {}
-          }
-        } catch (_) {}
-      }
-      return discoveredDirs
-    }
-    const out = []
-    for (const raw of skillPaths) {
-      if (typeof raw !== 'string') continue
-      const s = raw.trim()
-      if (!s || s.startsWith('-') || /[\r\n\0]/.test(s)) continue
-      try {
-        const real = fs.realpathSync(s)
-        if (!fs.statSync(real).isDirectory()) continue
-        const inRoot = realRoots.some(r => localStoreMod.isPathWithinRoot(real, r))
-        const normReal = process.platform === 'win32' ? real.toLowerCase() : real
-        if (inRoot || getDiscoveredDirs().has(normReal)) {
-          out.push(real)
-        }
-      } catch (_) {}
-    }
-    return out
+    return core.filterAllowedSkillPaths(skillPaths, safeCwd, getApprovedSkillDirs())
   }
 
   function getAllowedOpenRoots() {
@@ -882,7 +777,7 @@ function boot() {
     core.setPathOverrides({ nodePath: validNode, piCliPath: validPi })
     if (st.removeCache) st.removeCache('pi-resolved')
     _piConfigured = true
-    if (_rpcEngine) { try { _rpcEngine.stop() } catch (_) {} }
+    if (getRpcEngine.peek()) { try { getRpcEngine.peek().stop() } catch (_) {} }
     return { ok: true, path: res.path, version: res.version || '' }
   }
 
@@ -895,7 +790,7 @@ function boot() {
     core.setPathOverrides({ nodePath: validNode, piCliPath: validPi })
     if (st.removeCache) st.removeCache('pi-resolved')
     _piConfigured = true
-    if (_rpcEngine) { try { _rpcEngine.stop() } catch (_) {} }
+    if (getRpcEngine.peek()) { try { getRpcEngine.peek().stop() } catch (_) {} }
     return { ok: true }
   }
 
@@ -990,7 +885,7 @@ function boot() {
           cwd: String(m.cwd || '').slice(0, 300),
           tool: fields.tool,
           title: fields.title,
-          decision: String(m.decision || '').slice(0, 20),
+          decision: deriveApprovalDecision(payload),
         })
       }
       return ok
@@ -1209,21 +1104,7 @@ function boot() {
       const eng = getRpcEngine()
       return !!(eng && eng.stopSession && eng.stopSession(sid))
     },
-    cancelSubagent: (cwd, flags) => {
-      const safeCwd = resolveAllowedWorkspaceCwd(cwd)
-      if (!safeCwd) return Promise.reject(new Error('工作目录尚未在本机授权'))
-      const f = (flags && typeof flags === 'object') ? flags : {}
-      const sid = typeof f.sessionId === 'string' && core.PI_SESSION_ID_RE.test(f.sessionId) ? f.sessionId : ''
-      if (!sid) return Promise.reject(new Error('会话 ID 无效'))
-      const tool = (f.tool && typeof f.tool === 'object')
-        ? { ...f.tool, skillPaths: filterAllowedSkillPaths(f.tool.skillPaths, safeCwd) }
-        : undefined
-      const eng = getRpcEngine()
-      if (!eng || !eng.command) return Promise.reject(new Error('RPC 引擎未加载'))
-      // 子代理运行期间 RPC 不接受并发 prompt；用 abort 中止本轮（会同时结束子代理与本轮输出）
-      return eng.command(safeCwd, core.applyLeanSystemPrompt({ tool, sessionId: sid, systemPrompt: '', extensions: workbenchExtensions(tool) }),
-        { type: 'abort' })
-    },
+    cancelSubagent: (cwd, flags) => window.piBridge.workbenchCommand(cwd, flags, 'abort'),
     hasPiSessionFile: id => {
       const sid = String(id || '')
       if (!core.PI_SESSION_ID_RE.test(sid)) return false
@@ -1362,12 +1243,31 @@ function boot() {
         return `data:${mime};base64,${fs.readFileSync(real).toString('base64')}`
       } catch (_) { return '' }
     },
+    quickReadImageAsync: async p => {
+      try {
+        const st = getStore()
+        const [real, root] = await Promise.all([
+          fs.promises.realpath(String(p || '')),
+          fs.promises.realpath(st.imageDir),
+        ])
+        if (!localStoreMod.isPathWithinRoot(real, root)) return ''
+        const stat = await fs.promises.stat(real)
+        if (!stat.isFile() || stat.size > 20 * 1024 * 1024) return ''
+        const ext = path.extname(real).slice(1).toLowerCase()
+        if (!/^(png|jpe?g|webp|gif|bmp|svg|avif)$/.test(ext)) return ''
+        const mime = ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg' : ext === 'svg' ? 'image/svg+xml' : 'image/' + ext
+        const buf = await fs.promises.readFile(real)
+        return `data:${mime};base64,${buf.toString('base64')}`
+      } catch (_) { return '' }
+    },
     quickSaveImageAs: (dataUrl, name) => {
       const m = /^data:image\/([a-zA-Z0-9+.-]+);base64,(.*)$/s.exec(String(dataUrl || ''))
       if (!m) return { ok: false, error: '图片格式无效' }
       let ext = m[1].toLowerCase()
       if (ext === 'jpeg') ext = 'jpg'
-      if (!/^(png|jpg|webp|gif|bmp|svg)$/.test(ext)) return { ok: false, error: '不支持的图片格式' }
+      if (!/^(png|jpg|webp|gif|bmp|avif)$/.test(ext)) return { ok: false, error: '不支持的图片格式' }
+      const estBytes = localStoreMod.estimateBase64Bytes(m[2])
+      if (!estBytes || estBytes > 20 * 1024 * 1024) return { ok: false, error: '图片为空或超过 20MB' }
       let buf
       try { buf = Buffer.from(m[2], 'base64') } catch (_) { return { ok: false, error: '图片解码失败' } }
       if (!buf.length || buf.length > 20 * 1024 * 1024) return { ok: false, error: '图片为空或超过 20MB' }
@@ -1433,7 +1333,7 @@ function boot() {
       }
       return r ? r.sessions : []
     },
-    // Git 快照 / 本轮 diff / 单文件与单轮回滚（仅 Git 仓库）
+    // Git 快照 / 本轮 diff（只读，不提供回滚；仅 Git 仓库）
     gitRepo: cwd => {
       const safe = resolveAllowedWorkspaceCwd(cwd)
       if (!safe) return false
@@ -1442,10 +1342,13 @@ function boot() {
     },
     gitSummary: (cwd, snap) => {
       const safe = resolveAllowedWorkspaceCwd(cwd)
-      if (!safe) return { ok: false, error: '工作目录尚未授权' }
+      if (!safe) return Promise.resolve({ ok: false, error: '工作目录尚未授权' })
       const g = getGitTools()
-      if (!g) return { ok: false, error: 'git 模块加载失败' }
-      try { return g.summary(safe, sanitizeSnapshot(snap)) } catch (e) { return { ok: false, error: String((e && e.message) || e) } }
+      if (!g) return Promise.resolve({ ok: false, error: 'git 模块加载失败' })
+      const fn = g.summaryAsync || g.summary
+      return Promise.resolve()
+        .then(() => fn(safe, sanitizeSnapshot(snap)))
+        .catch(e => ({ ok: false, error: String((e && e.message) || e) }))
     },
     // RPC 引擎与配置（setConfig 仅接受引擎偏好，路径只能经 pickExecutable/clearExecutable 变更）
     getConfig: () => sanitizePublicConfig(getStore().loadConfig()),
@@ -1474,18 +1377,18 @@ function boot() {
         .then(() => eng.prewarm(safeCwd, core.applyLeanSystemPrompt(safeFlags)))
         .catch(() => false)
     },
-    stopRpc: () => (_rpcEngine ? _rpcEngine.stop() : null),
+    stopRpc: () => (getRpcEngine.peek() ? getRpcEngine.peek().stop() : null),
     getRpcDefaults: (cwd, flags) => {
       const safeCwd = resolveAllowedWorkspaceCwd(cwd)
       if (!safeCwd) return null
-      const eng = _rpcEngine || getRpcEngine()
+      const eng = getRpcEngine.peek() || getRpcEngine()
       const safeFlags = (flags && typeof flags === 'object' && flags.tool && typeof flags.tool === 'object')
         ? { ...flags, tool: { ...flags.tool, skillPaths: filterAllowedSkillPaths(flags.tool.skillPaths, safeCwd) } }
         : { ...(flags || {}) }
       safeFlags.extensions = workbenchExtensions(safeFlags.tool)
       return (eng && eng.getCachedDefaults) ? eng.getCachedDefaults(safeCwd, core.applyLeanSystemPrompt(safeFlags)) : null
     },
-    // 操作审计：本地 JSONL，脱敏、按天分片（审计写入只在 Node 侧触发：runner / 审批 / 回滚 / 数据操作；渲染层仅可记录扩展开关）
+    // 操作审计：本地 JSONL，脱敏、按天分片（审计写入只在 Node 侧触发：runner / 审批 / 数据操作；渲染层仅可记录扩展开关）
     auditTail: n => { const a = getAudit(); return a ? a.tail(n) : [] },
     auditTailAsync: n => { const a = getAudit(); return (a && a.tailAsync) ? a.tailAsync(n) : Promise.resolve(a ? a.tail(n) : []) },
     auditExport: days => { const a = getAudit(); return a ? a.exportMd(days) : '' },

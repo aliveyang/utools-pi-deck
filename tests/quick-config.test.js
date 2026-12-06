@@ -165,4 +165,16 @@ describe('quick-config', () => {
     expect(st.keyKind).toBe('none')
     expect(cfg.getSecret('openai').apiKey).toBe('')
   })
+
+  it('拒绝包含换行或控制字符的 apiKey', () => {
+    expect(cfg.saveProvider({ id: 'openai', apiKey: 'sk-1\r\nX-Test: 1' }).ok).toBe(false)
+    expect(cfg.saveProvider({ id: 'openai', apiKey: 'sk-1\0bad' }).ok).toBe(false)
+  })
+
+  it('不命中 Object.prototype 键名（toString / valueOf / hasOwnProperty）', () => {
+    expect(cfg.setActive('toString').ok).toBe(false)
+    expect(cfg.removeProvider('valueOf').ok).toBe(false)
+    expect(cfg.removeKey('hasOwnProperty').ok).toBe(false)
+    expect(cfg.getSecret('toString')).toBe(null)
+  })
 })

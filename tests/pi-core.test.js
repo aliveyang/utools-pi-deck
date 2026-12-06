@@ -82,6 +82,12 @@ describe('buildPermArgs 权限档位 → pi argv', () => {
       '--tools', 'mcp__github__*', '-ne', '-e', 'builtin:mcp', '-ns', '-nc', '-np', '--no-approve',
     ])
   })
+
+  it('无内置工具 + 启用内置扩展：保留 plan,todo,subagent 而不退化为 -nt', () => {
+    expect(core.buildPermArgs(tool({ list: [], ext: true }))).toEqual([
+      '--tools', 'plan,todo,subagent', '--no-mcp', '-ns', '-nc', '-np', '--no-approve',
+    ])
+  })
 })
 
 describe('permFlags / applyLeanSystemPrompt', () => {
@@ -504,5 +510,22 @@ describe('validateNodeExecutable 与 validatePiCliPath 安全校验', () => {
     const delRes = core.deletePiSessions(['pideck-s1111', 'pideck-s2222', 'pideck-link1'], sessRoot)
     expect(delRes).toEqual({ ok: true, removed: 2 })
     expect(existsSync(join(outside, 'secret.txt'))).toBe(true)
+
+    // subagentToolsFor 只取当前允许列表与只读工具集交集，未授读工具返回空
+    expect(core.subagentToolsFor({ list: [] })).toEqual([])
+    expect(core.subagentToolsFor({ list: ['bash', 'write'] })).toEqual([])
+    expect(core.subagentToolsFor({ list: ['read', 'grep', 'edit'] })).toEqual(['read', 'grep'])
+
+    // listTemplates 仅读取文件前 8KB，且拦截指向工作区外的软链模板
+    const tplWs = mkdtempSync(join(fixtureDir, 'tpl-ws-'))
+    const promptDir = join(tplWs, '.pi', 'prompts')
+    mkdirSync(promptDir, { recursive: true })
+    writeFileSync(join(promptDir, 'ok.md'), '---\ndescription: first-8kb\n---\n' + 'a'.repeat(12000))
+    const outTpl = join(outside, 'evil-tpl.md')
+    writeFileSync(outTpl, '---\ndescription: outside-secret\n---\n')
+    try { symlinkSync(outTpl, join(promptDir, 'evil.md')) } catch (_) {}
+    const tpls = core.listTemplates(tplWs)
+    expect(tpls.some(t => t.name === 'ok' && t.description === 'first-8kb')).toBe(true)
+    expect(tpls.some(t => t.name === 'evil')).toBe(false)
   })
 })

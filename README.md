@@ -15,7 +15,7 @@ uTools 内的双模式 AI 助手：**快速模式**不依赖 Node/pi，配置一
 | `生图`、`画图` | 快速生图 | 兼容 OpenAI Images 端点，结果落本机并可复制/另存/重生成 |
 | `工作台`、`智能体`、`agent`、处理文件 | 工作台 | 需要 Node 与 pi CLI，默认只读，写文件与执行命令逐次审批 |
 
-## 快速模式（v2.0）
+## 快速模式（v1.1）
 
 1. 设置 → **快速** → 选择供应商（OpenAI / DeepSeek / OpenRouter / Ollama）或添加自定义端点。
 2. 填写 Base URL、API Key 与模型 ID；可一键拉取模型列表、测试连接；生图再填一个 image model。
@@ -27,11 +27,11 @@ uTools 内的双模式 AI 助手：**快速模式**不依赖 Node/pi，配置一
 - 设置页只显示「已配置 / 未配置」，不回显 Key 原文；可随时清除。
 - 不支持环境变量型 / 命令型凭证（`$VAR`、`!cmd`），请直接填写 API Key；更换 Base URL 的协议、域名或端口时须重新填写 Key，已保存的 Key 不会发往新地址。
 - 生图结果为远程地址时，只下载 https 公网地址，或与供应商同源的地址（协议、域名、端口均相同；本机 / 自建服务）。
-- 只支持 OpenAI-compatible 协议；Anthropic / Gemini 原生协议不在 v2.0 范围内。
+- 只支持 OpenAI-compatible 协议；Anthropic / Gemini 原生协议不在 v1.1 范围内。
 - 快速会话存 `utools.dbStorage`（可云同步），按 850 KB 预算裁剪；不分配 Pi 会话 ID。
 - 对话支持停止、重发、复制回答，以及编辑历史用户消息（发送后从该条重新开始）。
 
-## 工作台模式（v2.0）
+## 工作台模式（v1.1）
 
 前置条件：Node.js **≥ 22.19** + pi CLI（`npm i -g @earendil-works/pi-coding-agent`）。找不到时工作台显示安装/指定路径引导（一键安装会先展示将执行的完整命令，确认后才在新终端执行），快速模式不受影响。
 

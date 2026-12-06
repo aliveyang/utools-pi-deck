@@ -1,6 +1,6 @@
 {
   "name": "pideck",
-  "version": "2.0.0",
+  "version": "1.1.0",
   "private": true,
   "description": "PiDeck - uTools 内的双模式 AI 助手（快速对话 / 翻译 / 生图 + Pi 工作台）",
   "scripts": {

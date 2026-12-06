@@ -25,8 +25,6 @@ function resetPiCache() {
   _resolvedHint = { nodePath: '', nodeVersion: '', piPath: '' }
   _findNodePromise = null
   _findPiPromise = null
-  _modelsCache = null
-  _modelsAt = 0
 }
 
 function seedResolvedPaths(hint) {
@@ -59,39 +57,41 @@ function isNodeExecutableName(filePath) {
   return /^node([.-]?v?\d+(\.\d+)*)?(\.exe)?$/i.test(base)
 }
 
+function checkNodeVersionOutput(out) {
+  const s = String(out || '').trim()
+  const m = /^v(\d+)\.(\d+)(?:\.\d+)?(?:[-+].*)?$/.exec(s)
+  if (!m) return { ok: false, error: `所选文件的 --version 输出异常：${s || '空'}` }
+  if (!isSupportedNodeVersion({ major: +m[1], minor: +m[2] })) {
+    return { ok: false, error: `Node 版本过低（${s}），需 >= 22.19` }
+  }
+  return { ok: true, version: s }
+}
+
+function isPiPackageDir(dir) {
+  const pkgBase = path.basename(dir).toLowerCase()
+  const scopeBase = path.basename(path.dirname(dir)).toLowerCase()
+  return pkgBase === 'pi-coding-agent' && scopeBase === '@earendil-works'
+}
+
 function validateNodeExecutable(rawPath) {
   const raw = typeof rawPath === 'string' ? rawPath.trim() : ''
   if (!raw) return { ok: false, error: '请选择有效的 Node 可执行文件' }
   let real
   try {
     real = fs.realpathSync(raw)
+    if (!fs.statSync(real).isFile()) return { ok: false, error: '所选 Node 路径必须是常规文件' }
   } catch (_) {
     return { ok: false, error: '所选 Node 文件不存在或无法访问' }
   }
-  try {
-    if (!fs.statSync(real).isFile()) {
-      return { ok: false, error: '所选 Node 路径必须是常规文件' }
-    }
-  } catch (_) {
-    return { ok: false, error: '所选 Node 文件不存在或无法访问' }
-  }
-  if (!isNodeExecutableName(real)) {
-    return { ok: false, error: '所选文件不是有效的 Node 可执行文件' }
-  }
+  if (!isNodeExecutableName(real)) return { ok: false, error: '所选文件不是有效的 Node 可执行文件' }
   let out = ''
   try {
-    out = execFileSync(real, ['--version'], { encoding: 'utf8', windowsHide: true, timeout: 5000 }).trim()
+    out = execFileSync(real, ['--version'], { encoding: 'utf8', windowsHide: true, timeout: 5000 })
   } catch (_) {
     return { ok: false, error: '无法执行 --version 验证所选 Node 文件' }
   }
-  const m = /^v(\d+)\.(\d+)(?:\.\d+)?(?:[-+].*)?$/.exec(out)
-  if (!m) {
-    return { ok: false, error: `所选文件的 --version 输出异常：${out || '空'}` }
-  }
-  if (!isSupportedNodeVersion({ major: +m[1], minor: +m[2] })) {
-    return { ok: false, error: `Node 版本过低（${out}），需 >= 22.19` }
-  }
-  return { ok: true, path: real, version: out }
+  const v = checkNodeVersionOutput(out)
+  return v.ok ? { ok: true, path: real, version: v.version } : v
 }
 
 function validatePiCliPath(rawPath) {
@@ -100,33 +100,18 @@ function validatePiCliPath(rawPath) {
   let real
   try {
     real = fs.realpathSync(raw)
+    if (!fs.statSync(real).isFile()) return { ok: false, error: '所选 pi CLI 路径必须是常规文件' }
   } catch (_) {
     return { ok: false, error: '所选 pi CLI 文件不存在或无法访问' }
   }
-  try {
-    if (!fs.statSync(real).isFile()) {
-      return { ok: false, error: '所选 pi CLI 路径必须是常规文件' }
-    }
-  } catch (_) {
-    return { ok: false, error: '所选 pi CLI 文件不存在或无法访问' }
-  }
-  if (!/\.(js|mjs|cjs)$/i.test(real)) {
-    return { ok: false, error: '所选 pi CLI 必须是 .js / .mjs / .cjs 脚本文件' }
-  }
+  if (!/\.(js|mjs|cjs)$/i.test(real)) return { ok: false, error: '所选 pi CLI 必须是 .js / .mjs / .cjs 脚本文件' }
   let dir = path.dirname(real)
   for (let i = 0; i < 6; i++) {
-    const pkgBase = path.basename(dir).toLowerCase()
-    const scopeBase = path.basename(path.dirname(dir)).toLowerCase()
-    if (pkgBase === 'pi-coding-agent' && scopeBase === '@earendil-works') {
-      const pkgFile = path.join(dir, 'package.json')
-      try {
-        if (fs.statSync(pkgFile).isFile()) {
-          const pkg = JSON.parse(fs.readFileSync(pkgFile, 'utf8'))
-          if (pkg && pkg.name === '@earendil-works/pi-coding-agent') {
-            return { ok: true, path: real, version: typeof pkg.version === 'string' ? pkg.version : '' }
-          }
-        }
-      } catch (_) {}
+    if (isPiPackageDir(dir)) {
+      const pkg = readJsonSafe(path.join(dir, 'package.json'))
+      if (pkg && pkg.name === '@earendil-works/pi-coding-agent') {
+        return { ok: true, path: real, version: typeof pkg.version === 'string' ? pkg.version : '' }
+      }
     }
     const parent = path.dirname(dir)
     if (parent === dir) break
@@ -141,35 +126,19 @@ async function validateNodeExecutableAsync(rawPath) {
   let real
   try {
     real = await fsp.realpath(raw)
+    if (!(await fsp.stat(real)).isFile()) return { ok: false, error: '所选 Node 路径必须是常规文件' }
   } catch (_) {
     return { ok: false, error: '所选 Node 文件不存在或无法访问' }
   }
-  try {
-    if (!(await fsp.stat(real)).isFile()) {
-      return { ok: false, error: '所选 Node 路径必须是常规文件' }
-    }
-  } catch (_) {
-    return { ok: false, error: '所选 Node 文件不存在或无法访问' }
-  }
-  if (!isNodeExecutableName(real)) {
-    return { ok: false, error: '所选文件不是有效的 Node 可执行文件' }
-  }
-  const v = await new Promise(resolve => {
+  if (!isNodeExecutableName(real)) return { ok: false, error: '所选文件不是有效的 Node 可执行文件' }
+  const out = await new Promise(resolve => {
     execFile(real, ['--version'], { encoding: 'utf8', windowsHide: true, timeout: 5000 }, (err, stdout) => {
-      resolve(err ? null : String(stdout || '').trim())
+      resolve(err ? null : String(stdout || ''))
     })
   })
-  if (v === null) {
-    return { ok: false, error: '无法执行 --version 验证所选 Node 文件' }
-  }
-  const m = /^v(\d+)\.(\d+)(?:\.\d+)?(?:[-+].*)?$/.exec(v)
-  if (!m) {
-    return { ok: false, error: `所选文件的 --version 输出异常：${v || '空'}` }
-  }
-  if (!isSupportedNodeVersion({ major: +m[1], minor: +m[2] })) {
-    return { ok: false, error: `Node 版本过低（${v}），需 >= 22.19` }
-  }
-  return { ok: true, path: real, version: v }
+  if (out === null) return { ok: false, error: '无法执行 --version 验证所选 Node 文件' }
+  const v = checkNodeVersionOutput(out)
+  return v.ok ? { ok: true, path: real, version: v.version } : v
 }
 
 async function validatePiCliPathAsync(rawPath) {
@@ -178,33 +147,21 @@ async function validatePiCliPathAsync(rawPath) {
   let real
   try {
     real = await fsp.realpath(raw)
+    if (!(await fsp.stat(real)).isFile()) return { ok: false, error: '所选 pi CLI 路径必须是常规文件' }
   } catch (_) {
     return { ok: false, error: '所选 pi CLI 文件不存在或无法访问' }
   }
-  try {
-    if (!(await fsp.stat(real)).isFile()) {
-      return { ok: false, error: '所选 pi CLI 路径必须是常规文件' }
-    }
-  } catch (_) {
-    return { ok: false, error: '所选 pi CLI 文件不存在或无法访问' }
-  }
-  if (!/\.(js|mjs|cjs)$/i.test(real)) {
-    return { ok: false, error: '所选 pi CLI 必须是 .js / .mjs / .cjs 脚本文件' }
-  }
+  if (!/\.(js|mjs|cjs)$/i.test(real)) return { ok: false, error: '所选 pi CLI 必须是 .js / .mjs / .cjs 脚本文件' }
   let dir = path.dirname(real)
   for (let i = 0; i < 6; i++) {
-    const pkgBase = path.basename(dir).toLowerCase()
-    const scopeBase = path.basename(path.dirname(dir)).toLowerCase()
-    if (pkgBase === 'pi-coding-agent' && scopeBase === '@earendil-works') {
+    if (isPiPackageDir(dir)) {
       const pkgFile = path.join(dir, 'package.json')
-      try {
-        if ((await fsp.stat(pkgFile)).isFile()) {
-          const pkg = JSON.parse(await fsp.readFile(pkgFile, 'utf8'))
-          if (pkg && pkg.name === '@earendil-works/pi-coding-agent') {
-            return { ok: true, path: real, version: typeof pkg.version === 'string' ? pkg.version : '' }
-          }
+      if (await existsAsync(pkgFile)) {
+        const pkg = await readJsonSafeAsync(pkgFile)
+        if (pkg && pkg.name === '@earendil-works/pi-coding-agent') {
+          return { ok: true, path: real, version: typeof pkg.version === 'string' ? pkg.version : '' }
         }
-      } catch (_) {}
+      }
     }
     const parent = path.dirname(dir)
     if (parent === dir) break
@@ -239,67 +196,32 @@ function parseSemverTag(name) {
   return m ? [+m[1], +m[2], +m[3]] : null
 }
 
+function sortVersionDirPaths(entries, root, relBin) {
+  return entries
+    .filter(d => d.isDirectory() && parseSemverTag(d.name))
+    .sort((a, b) => {
+      const va = parseSemverTag(a.name), vb = parseSemverTag(b.name)
+      return (vb[0] - va[0]) || (vb[1] - va[1]) || (vb[2] - va[2])
+    })
+    .map(d => path.join(root, d.name, relBin))
+}
+
 function listVersionDirsDesc(root, relBin) {
   try {
     if (!root || !fs.existsSync(root)) return []
-    const dirs = fs.readdirSync(root, { withFileTypes: true })
-      .filter(d => d.isDirectory() && parseSemverTag(d.name))
-      .sort((a, b) => {
-        const va = parseSemverTag(a.name), vb = parseSemverTag(b.name)
-        return (vb[0] - va[0]) || (vb[1] - va[1]) || (vb[2] - va[2])
-      })
-    return dirs.map(d => path.join(root, d.name, relBin))
+    return sortVersionDirPaths(fs.readdirSync(root, { withFileTypes: true }), root, relBin)
   } catch (_) { return [] }
 }
 
 async function listVersionDirsDescAsync(root, relBin) {
   try {
     if (!root || !(await existsAsync(root))) return []
-    const entries = await fsp.readdir(root, { withFileTypes: true })
-    const dirs = entries
-      .filter(d => d.isDirectory() && parseSemverTag(d.name))
-      .sort((a, b) => {
-        const va = parseSemverTag(a.name), vb = parseSemverTag(b.name)
-        return (vb[0] - va[0]) || (vb[1] - va[1]) || (vb[2] - va[2])
-      })
-    return dirs.map(d => path.join(root, d.name, relBin))
+    return sortVersionDirPaths(await fsp.readdir(root, { withFileTypes: true }), root, relBin)
   } catch (_) { return [] }
 }
 
-function buildNodeCandidatesSync() {
+function assembleNodeCandidates(winNvm, winFnm, unixNvm, unixFnm) {
   const home = os.homedir()
-  return [
-    _overrides.nodePath,
-    process.env.PIDECK_NODE,
-    // Windows 版本管理器与常见安装路径
-    process.env.NVM_SYMLINK ? path.join(process.env.NVM_SYMLINK, 'node.exe') : '',
-    ...listVersionDirsDesc(process.env.NVM_HOME || path.join(process.env.APPDATA || path.join(home, 'AppData', 'Roaming'), 'nvm'), 'node.exe'),
-    path.join(home, '.volta', 'bin', 'node.exe'),
-    path.join(home, 'scoop', 'shims', 'node.exe'),
-    ...listVersionDirsDesc(path.join(process.env.APPDATA || path.join(home, 'AppData', 'Roaming'), 'fnm', 'node-versions'), path.join('installation', 'node.exe')),
-    path.join(home, 'AppData', 'Roaming', 'npm', 'node.exe'),
-    'C:\\Program Files\\nodejs\\node.exe',
-    'C:\\Program Files (x86)\\nodejs\\node.exe',
-    // macOS / Linux 版本管理器与系统路径
-    '/opt/homebrew/bin/node',
-    '/usr/local/bin/node',
-    '/usr/bin/node',
-    path.join(home, '.volta', 'bin', 'node'),
-    ...listVersionDirsDesc(path.join(home, '.nvm', 'versions', 'node'), path.join('bin', 'node')),
-    ...listVersionDirsDesc(path.join(home, '.fnm', 'node-versions'), path.join('installation', 'bin', 'node')),
-    'node',
-  ].filter(Boolean)
-}
-
-async function buildNodeCandidatesAsync() {
-  const home = os.homedir()
-  const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming')
-  const [winNvm, winFnm, unixNvm, unixFnm] = await Promise.all([
-    listVersionDirsDescAsync(process.env.NVM_HOME || path.join(appData, 'nvm'), 'node.exe'),
-    listVersionDirsDescAsync(path.join(appData, 'fnm', 'node-versions'), path.join('installation', 'node.exe')),
-    listVersionDirsDescAsync(path.join(home, '.nvm', 'versions', 'node'), path.join('bin', 'node')),
-    listVersionDirsDescAsync(path.join(home, '.fnm', 'node-versions'), path.join('installation', 'bin', 'node')),
-  ])
   return [
     _overrides.nodePath,
     process.env.PIDECK_NODE,
@@ -321,8 +243,39 @@ async function buildNodeCandidatesAsync() {
   ].filter(Boolean)
 }
 
+function buildNodeCandidatesSync() {
+  const home = os.homedir()
+  const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming')
+  return assembleNodeCandidates(
+    listVersionDirsDesc(process.env.NVM_HOME || path.join(appData, 'nvm'), 'node.exe'),
+    listVersionDirsDesc(path.join(appData, 'fnm', 'node-versions'), path.join('installation', 'node.exe')),
+    listVersionDirsDesc(path.join(home, '.nvm', 'versions', 'node'), path.join('bin', 'node')),
+    listVersionDirsDesc(path.join(home, '.fnm', 'node-versions'), path.join('installation', 'bin', 'node')),
+  )
+}
+
+async function buildNodeCandidatesAsync() {
+  const home = os.homedir()
+  const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming')
+  const [winNvm, winFnm, unixNvm, unixFnm] = await Promise.all([
+    listVersionDirsDescAsync(process.env.NVM_HOME || path.join(appData, 'nvm'), 'node.exe'),
+    listVersionDirsDescAsync(path.join(appData, 'fnm', 'node-versions'), path.join('installation', 'node.exe')),
+    listVersionDirsDescAsync(path.join(home, '.nvm', 'versions', 'node'), path.join('bin', 'node')),
+    listVersionDirsDescAsync(path.join(home, '.fnm', 'node-versions'), path.join('installation', 'bin', 'node')),
+  ])
+  return assembleNodeCandidates(winNvm, winFnm, unixNvm, unixFnm)
+}
+
 function findNode() {
   if (_nodeCache) return _nodeCache
+  if (!_overrides.nodePath && !process.env.PIDECK_NODE && _resolvedHint.nodePath && _resolvedHint.nodePath !== 'node') {
+    const hv = parseNodeVersionStr(_resolvedHint.nodeVersion)
+    if (isSupportedNodeVersion(hv) && fs.existsSync(_resolvedHint.nodePath)) {
+      _nodeCache = _resolvedHint.nodePath
+      _nodeVersionCache = hv.raw
+      return _nodeCache
+    }
+  }
   const rawCandidates = buildNodeCandidatesSync()
   const seen = new Set()
   for (const cmd of rawCandidates) {
@@ -373,62 +326,58 @@ function findNodeAsync() {
   return _findNodePromise
 }
 
-function buildPiBaseCandidatesSync() {
-  const home = os.homedir()
-  const pkgCli = path.join('@earendil-works', 'pi-coding-agent', 'dist', 'bundle', 'cli.js')
-  const relCli = path.join('node_modules', pkgCli)
-  const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming')
-  const localAppData = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local')
-  return {
-    relCli,
-    candidates: [
-      _overrides.piCliPath,
-      process.env.PIDECK_PI_CLI,
-      path.join(appData, 'npm', relCli),
-      path.join(home, '.local', 'share', 'pnpm', 'global', relCli),
-      path.join(localAppData, 'pnpm', 'global', '5', relCli),
-      path.join(home, 'scoop', 'persist', 'nodejs', relCli),
-      path.join(home, '.volta', 'tools', 'image', 'packages', '@earendil-works', 'pi-coding-agent', 'lib', relCli),
-      process.env.NVM_SYMLINK ? path.join(process.env.NVM_SYMLINK, relCli) : '',
-      ...listVersionDirsDesc(process.env.NVM_HOME || path.join(appData, 'nvm'), relCli),
-      '/usr/local/lib/' + relCli,
-      '/opt/homebrew/lib/' + relCli,
-      ...listVersionDirsDesc(path.join(home, '.nvm', 'versions', 'node'), path.join('lib', relCli)),
-    ].filter(Boolean),
-  }
-}
+const PI_REL_CLI = path.join('node_modules', '@earendil-works', 'pi-coding-agent', 'dist', 'bundle', 'cli.js')
 
-async function buildPiBaseCandidatesAsync() {
+function assemblePiCandidates(winNvm, unixNvm) {
   const home = os.homedir()
-  const pkgCli = path.join('@earendil-works', 'pi-coding-agent', 'dist', 'bundle', 'cli.js')
-  const relCli = path.join('node_modules', pkgCli)
   const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming')
   const localAppData = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local')
-  const [winNvm, unixNvm] = await Promise.all([
-    listVersionDirsDescAsync(process.env.NVM_HOME || path.join(appData, 'nvm'), relCli),
-    listVersionDirsDescAsync(path.join(home, '.nvm', 'versions', 'node'), path.join('lib', relCli)),
-  ])
   return {
-    relCli,
+    relCli: PI_REL_CLI,
     candidates: [
       _overrides.piCliPath,
       process.env.PIDECK_PI_CLI,
-      path.join(appData, 'npm', relCli),
-      path.join(home, '.local', 'share', 'pnpm', 'global', relCli),
-      path.join(localAppData, 'pnpm', 'global', '5', relCli),
-      path.join(home, 'scoop', 'persist', 'nodejs', relCli),
-      path.join(home, '.volta', 'tools', 'image', 'packages', '@earendil-works', 'pi-coding-agent', 'lib', relCli),
-      process.env.NVM_SYMLINK ? path.join(process.env.NVM_SYMLINK, relCli) : '',
+      path.join(appData, 'npm', PI_REL_CLI),
+      path.join(home, '.local', 'share', 'pnpm', 'global', PI_REL_CLI),
+      path.join(localAppData, 'pnpm', 'global', '5', PI_REL_CLI),
+      path.join(home, 'scoop', 'persist', 'nodejs', PI_REL_CLI),
+      path.join(home, '.volta', 'tools', 'image', 'packages', '@earendil-works', 'pi-coding-agent', 'lib', PI_REL_CLI),
+      process.env.NVM_SYMLINK ? path.join(process.env.NVM_SYMLINK, PI_REL_CLI) : '',
       ...winNvm,
-      '/usr/local/lib/' + relCli,
-      '/opt/homebrew/lib/' + relCli,
+      '/usr/local/lib/' + PI_REL_CLI,
+      '/opt/homebrew/lib/' + PI_REL_CLI,
       ...unixNvm,
     ].filter(Boolean),
   }
 }
 
+function buildPiBaseCandidatesSync() {
+  const home = os.homedir()
+  const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming')
+  return assemblePiCandidates(
+    listVersionDirsDesc(process.env.NVM_HOME || path.join(appData, 'nvm'), PI_REL_CLI),
+    listVersionDirsDesc(path.join(home, '.nvm', 'versions', 'node'), path.join('lib', PI_REL_CLI)),
+  )
+}
+
+async function buildPiBaseCandidatesAsync() {
+  const home = os.homedir()
+  const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming')
+  const [winNvm, unixNvm] = await Promise.all([
+    listVersionDirsDescAsync(process.env.NVM_HOME || path.join(appData, 'nvm'), PI_REL_CLI),
+    listVersionDirsDescAsync(path.join(home, '.nvm', 'versions', 'node'), path.join('lib', PI_REL_CLI)),
+  ])
+  return assemblePiCandidates(winNvm, unixNvm)
+}
+
 function findPiCli() {
   if (_piCache) return _piCache
+  if (!_overrides.piCliPath && !process.env.PIDECK_PI_CLI && _resolvedHint.piPath) {
+    if (fs.existsSync(_resolvedHint.piPath)) {
+      _piCache = _resolvedHint.piPath
+      return _piCache
+    }
+  }
   const { relCli, candidates } = buildPiBaseCandidatesSync()
   // PATH 兜底：where / which pi（兼容 Windows npm shim 与 macOS/Linux 符号链接）
   if (!candidates.some(p => fs.existsSync(p))) {
@@ -726,8 +675,9 @@ function skillRoots(cwd) {
 
 function listSkills(cwd, extraRoots) {
   const out = [], seen = new Set()
+  const visited = new Set()
   const roots = [...skillRoots(cwd), ...(Array.isArray(extraRoots) ? extraRoots : [])]
-  for (const r of roots) scanSkillsDir(r, out, seen)
+  for (const r of roots) scanSkillsDir(r, out, seen, visited)
   return out
 }
 
@@ -739,22 +689,84 @@ async function listSkillsAsync(cwd, extraRoots) {
   return out
 }
 
+function filterAllowedSkillPaths(skillPaths, safeCwd, extraRoots) {
+  if (!Array.isArray(skillPaths) || !skillPaths.length) return []
+  const roots = [...skillRoots(safeCwd), ...(Array.isArray(extraRoots) ? extraRoots : [])]
+  const realRoots = []
+  for (const r of roots) {
+    try { realRoots.push(fs.realpathSync(r)) } catch (_) {}
+  }
+  let discoveredDirs = null
+  const getDiscoveredDirs = () => {
+    if (discoveredDirs) return discoveredDirs
+    discoveredDirs = new Set()
+    try {
+      for (const sk of (listSkills(safeCwd, extraRoots) || [])) {
+        if (!sk || !sk.dir) continue
+        try {
+          const realSk = fs.realpathSync(sk.dir)
+          discoveredDirs.add(process.platform === 'win32' ? realSk.toLowerCase() : realSk)
+        } catch (_) {}
+      }
+    } catch (_) {}
+    return discoveredDirs
+  }
+  const out = []
+  for (const raw of skillPaths) {
+    if (typeof raw !== 'string') continue
+    const s = raw.trim()
+    if (!s || s.startsWith('-') || /[\r\n\0]/.test(s)) continue
+    try {
+      const real = fs.realpathSync(s)
+      if (!fs.statSync(real).isDirectory()) continue
+      const inRoot = realRoots.some(r => isPathWithinRoot(real, r))
+      const normReal = process.platform === 'win32' ? real.toLowerCase() : real
+      if (inRoot || getDiscoveredDirs().has(normReal)) out.push(real)
+    } catch (_) {}
+  }
+  return out
+}
+
 // 提示词模板：~/.pi/agent/prompts 与工作区 .pi/prompts 下的 .md 文件
+function readHeadUtf8(file, maxBytes = 8192) {
+  let fd
+  try {
+    fd = fs.openSync(file, 'r')
+    const buf = Buffer.allocUnsafe(maxBytes)
+    const n = fs.readSync(fd, buf, 0, maxBytes, 0)
+    return buf.subarray(0, n).toString('utf8')
+  } finally {
+    if (fd !== undefined) { try { fs.closeSync(fd) } catch (_) {} }
+  }
+}
+
 function listTemplates(cwd) {
   const dirs = []
-  if (cwd) dirs.push({ dir: path.join(cwd, '.pi', 'prompts'), source: 'project' })
-  dirs.push({ dir: path.join(agentDir(), 'prompts'), source: 'global' })
+  let realCwd = ''
+  if (cwd) {
+    try { realCwd = fs.realpathSync(cwd) } catch (_) { realCwd = '' }
+    if (realCwd) dirs.push({ dir: path.join(realCwd, '.pi', 'prompts'), source: 'project', root: realCwd })
+  }
+  const globalDir = path.join(agentDir(), 'prompts')
+  let realGlobalDir = ''
+  try { realGlobalDir = fs.realpathSync(globalDir) } catch (_) { realGlobalDir = '' }
+  dirs.push({ dir: globalDir, source: 'global', root: realGlobalDir })
   const out = []
   for (const item of dirs) {
+    let realDir = ''
+    try { realDir = fs.realpathSync(item.dir) } catch (_) { continue }
+    if (item.source === 'project' && (!item.root || !isPathWithinRoot(realDir, item.root))) continue
     let names = []
-    try { names = fs.readdirSync(item.dir) } catch (_) { continue }
+    try { names = fs.readdirSync(realDir) } catch (_) { continue }
     for (const name of names) {
       if (!name.toLowerCase().endsWith('.md')) continue
-      const file = path.join(item.dir, name)
+      const file = path.join(realDir, name)
       try {
-        const st = fs.statSync(file)
+        const realFile = fs.realpathSync(file)
+        if (!isPathWithinRoot(realFile, realDir)) continue
+        const st = fs.statSync(realFile)
         if (!st.isFile()) continue
-        const text = fs.readFileSync(file, 'utf8').slice(0, 4000)
+        const text = readHeadUtf8(realFile, 8192).slice(0, 4000)
         let description = ''
         const fm = /^---[\s\S]*?\ndescription:\s*(.+?)\s*$/m.exec(text)
         if (fm) description = fm[1].replace(/^["']|["']$/g, '')
@@ -763,7 +775,7 @@ function listTemplates(cwd) {
             .find(l => l && !l.startsWith('---') && !l.startsWith('#') && !l.startsWith('```'))
           description = line || ''
         }
-        out.push({ name: name.slice(0, -3), description: description.slice(0, 120), path: file, source: item.source })
+        out.push({ name: name.slice(0, -3), description: description.slice(0, 120), path: realFile, source: item.source })
       } catch (_) {}
     }
   }
@@ -775,10 +787,7 @@ function listTemplates(cwd) {
   }).slice(0, 100)
 }
 
-// ---------- 模型列表（带 TTL 缓存） ----------
-let _modelsCache = null
-let _modelsAt = 0
-const MODELS_TTL = 60 * 1000
+// ---------- 模型列表输出解析 ----------
 function parseModelsOutput(stdout) {
   const models = []
   for (const line of String(stdout || '').split(/\r?\n/)) {
@@ -786,15 +795,6 @@ function parseModelsOutput(stdout) {
     const parts = line.trim().split(/\s{2,}|\s+/)
     if (parts.length >= 2) models.push({ provider: parts[0], model: parts[1], display: `${parts[0]}/${parts[1]}` })
   }
-  return models
-}
-function listModels(force) {
-  if (!force && _modelsCache && Date.now() - _modelsAt < MODELS_TTL) return _modelsCache
-  const { node, cli } = resolvePi()
-  const out = execFileSync(node, [cli, '--list-models'], { encoding: 'utf8', windowsHide: true, timeout: 30000 })
-  const models = parseModelsOutput(out)
-  _modelsCache = models
-  _modelsAt = Date.now()
   return models
 }
 
@@ -916,6 +916,11 @@ function safeSystemPrompt(raw) {
   return raw.startsWith('-') ? ' ' + raw : raw
 }
 
+function subagentToolsFor(tool) {
+  const allowed = new Set(READ_TOOL_NAMES)
+  return normalizeTool(tool).list.filter(n => allowed.has(n))
+}
+
 // 规范化工具权限结构（缺失时默认最安全的只读档）
 function normalizeTool(tool) {
   const t = (tool && typeof tool === 'object') ? tool : {}
@@ -951,8 +956,11 @@ function buildPermArgs(tool) {
   const mcpOff = t.mcp === 'off' || (t.mcp === 'servers' && !servers.length)
   const list = t.list.slice()
   if (!list.length) {
-    if (t.mcp === 'servers' && servers.length) {
-      args.push('--tools', servers.map(x => 'mcp__' + x + '__*').join(','))
+    const extra = []
+    if (t.ext === true) extra.push('plan,todo,subagent')
+    if (t.mcp === 'servers' && servers.length) extra.push(servers.map(x => 'mcp__' + x + '__*').join(','))
+    if (extra.length) {
+      args.push('--tools', extra.join(','))
     } else {
       args.push('-nt')
     }
@@ -1354,6 +1362,6 @@ module.exports = {
   resolvePi, resolvePiAsync, resetPiCache, setPathOverrides, seedResolvedPaths,
   isNodeExecutableName, validateNodeExecutable, validateNodeExecutableAsync, validatePiCliPath, validatePiCliPathAsync,
   makeLineBuffer, pushChunk, makeTextStream, validateCwd, effectiveCwd, resolveCwd,
-  listSkills, listSkillsAsync, listTemplates, skillRoots, parseModelsOutput, listModels, listFiles, listFilesAsync, buildArgs, buildPermArgs, normalizeTool, permFlags, applyLeanSystemPrompt, safeSystemPrompt, detectContextFiles, LEAN_SYSTEM_PROMPT, getDefaults, hasPiSession, deletePiSession, deletePiSessions, getEnv, getEnvAsync, mapPiEvent, agentDir,
+  listSkills, listSkillsAsync, filterAllowedSkillPaths, listTemplates, skillRoots, parseModelsOutput, listFiles, listFilesAsync, buildArgs, buildPermArgs, normalizeTool, subagentToolsFor, permFlags, applyLeanSystemPrompt, safeSystemPrompt, detectContextFiles, LEAN_SYSTEM_PROMPT, getDefaults, hasPiSession, deletePiSession, deletePiSessions, getEnv, getEnvAsync, mapPiEvent, agentDir,
   os, path, fs,
 }

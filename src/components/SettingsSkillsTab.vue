@@ -115,7 +115,6 @@ onMounted(load)
 .sk-head { display: flex; align-items: baseline; gap: 8px; }
 .sk-title { font-size: 12.5px; font-weight: 500; color: var(--ink); }
 .sk-sub { font-size: 10.5px; color: var(--ink-3); }
-.spacer { flex: 1; }
 .sk-block { display: flex; flex-direction: column; gap: 5px; }
 .sk-label { font-size: 11px; color: var(--ink-3); }
 .sk-row { display: flex; align-items: center; gap: 8px; border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; }
@@ -127,7 +126,6 @@ onMounted(load)
 .sk-empty { font-size: 11px; color: var(--ink-3); padding: 2px 4px; }
 .sk-error { font-size: 11px; color: var(--danger); background: var(--danger-soft); border-radius: 6px; padding: 6px 9px; }
 .sk-hint { font-size: 10.5px; color: var(--ink-3); }
-.mini-btn.danger { color: var(--danger); border-color: var(--danger); }
 .accent-btn { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
 .accent-btn:hover { background: var(--accent-strong); }
 </style>

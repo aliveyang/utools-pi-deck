@@ -1,6 +1,7 @@
 import { createApp } from 'vue'
 import './main.css'
 import App from './App.vue'
+import { perfNow } from './utils.js'
 
 // dev 预览模式（无 uTools）注入 mock piBridge，使浏览器能真实调用 pi CLI
 if (import.meta.env.DEV && !window.utools && !window.piBridge) {
@@ -16,7 +17,6 @@ if (window.utools && !window.__pideckEnterQueue) {
   })
 }
 
-const perfNow = () => (typeof performance !== 'undefined' && typeof performance.now === 'function') ? performance.now() : Date.now()
 const perf = window.__pideckPerf = window.__pideckPerf || {}
 perf.scriptStart = perfNow()
 

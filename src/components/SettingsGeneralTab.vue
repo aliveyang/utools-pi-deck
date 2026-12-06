@@ -116,8 +116,6 @@ const usageRoot = computed(() => (usage.value && usage.value.root) || '')
 
 <style scoped>
 .pane { display: flex; flex-direction: column; gap: 9px; }
-.field-label { font-size: 11px; color: var(--ink-3); margin-top: 6px; }
-.field-label:first-child { margin-top: 0; }
 .engine-row { display: flex; gap: 8px; }
 .layout-opt {
   flex: 1; text-align: left; padding: 8px 9px; border-radius: var(--r-sm); background: var(--surface);
@@ -135,5 +133,4 @@ const usageRoot = computed(() => (usage.value && usage.value.root) || '')
 .usage-root { font-family: var(--mono); font-size: 10px; color: var(--ink-3); max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .usage-list { display: flex; flex-wrap: wrap; gap: 4px 12px; }
 .usage-item { display: inline-flex; gap: 6px; font-size: 10.5px; color: var(--ink-3); }
-.spacer { flex: 1; }
 </style>

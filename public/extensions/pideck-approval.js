@@ -1,11 +1,11 @@
 /**
  * PiDeck 审批门（内置扩展）
- * 在写文件 / 执行命令 / 调用 MCP 工具前通过 RPC 扩展 UI 询问用户：允许本次 / 允许本会话 / 拒绝。
+ * 默认采用只读工具白名单（read/grep/find/ls/plan/todo/subagent 免审批），
+ * 其余任何工具（含写文件 / 执行命令 / MCP / 第三方扩展工具）在调用前均通过 RPC 扩展 UI 询问用户：允许本次 / 允许本会话 / 拒绝。
  * 仅作为 UX 护栏，不是 OS 级沙箱；扩展本身仍拥有当前用户权限。
  */
-const RISKY_TOOLS = new Set(['edit', 'write', 'bash', 'powershell'])
-// pi 默认以 codemode 暴露 MCP 工具（经 codemode 工具调用）；exposure 为 direct 时工具名为 mcp__<server>__<tool>
-const isMcpTool = name => name === 'codemode' || /^mcp__.+__.+$/.test(name)
+const SAFE_TOOLS = new Set(['read', 'grep', 'find', 'ls', 'plan', 'todo', 'subagent'])
+const PATH_TOOLS = new Set(['edit', 'write'])
 const APPROVAL_TIMEOUT_MS = 5 * 60 * 1000
 
 function summarize(event) {
@@ -13,12 +13,12 @@ function summarize(event) {
   if (event.toolName === 'bash' || event.toolName === 'powershell') {
     return String(input.command || input.script || '').replace(/\s+/g, ' ').slice(0, 180)
   }
-  if (isMcpTool(event.toolName)) {
-    // MCP / codemode 调用没有统一入参：给出单行入参摘要
-    try { return JSON.stringify(input).replace(/\s+/g, ' ').slice(0, 180) } catch (_) { return '' }
+  if (PATH_TOOLS.has(event.toolName)) {
+    const p = input.path || input.filePath || input.file_path || input.file || ''
+    return String(p).slice(0, 180)
   }
-  const p = input.path || input.filePath || input.file_path || input.file || ''
-  return String(p).slice(0, 180)
+  // MCP / codemode / 其他扩展工具没有统一入参：给出单行入参摘要
+  try { return JSON.stringify(input).replace(/\s+/g, ' ').slice(0, 180) } catch (_) { return '' }
 }
 
 export default function (pi) {
@@ -28,7 +28,7 @@ export default function (pi) {
   pi.on('session_start', () => { allowed.clear() })
 
   pi.on('tool_call', async (event, ctx) => {
-    if (!RISKY_TOOLS.has(event.toolName) && !isMcpTool(event.toolName)) return undefined
+    if (SAFE_TOOLS.has(event.toolName)) return undefined
     if (allowed.has(event.toolName)) return undefined
     if (!ctx.hasUI) {
       return { block: true, reason: 'PiDeck 未连接审批界面，已阻止高风险工具' }

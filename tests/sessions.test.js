@@ -354,8 +354,22 @@ describe('v1.0.3 工作台会话迁移', () => {
       const list = clearAllSessions()
       expect(list.filter(x => x && x.id === s.id)).toHaveLength(1)
       expect(list.some(x => x && x.piSessionId === s.piSessionId)).toBe(true)
+
+      const s2 = createSession('agent')
+      const list2 = clearSessionsByMode('workbench')
+      expect(list2.some(x => x && x.id === s2.id && x.piSessionId === s2.piSessionId)).toBe(true)
     } finally {
       globalThis.window.piBridge = orig
     }
+  })
+
+  it('快速模式索引超过 300 条上限时自动淘汰最旧会话与条目', () => {
+    localStorage.clear()
+    for (let i = 0; i < 305; i++) {
+      createSession('q-chat', {}, { mode: 'quick' })
+    }
+    const list = listSessions({ mode: 'quick' })
+    expect(list).toHaveLength(300)
+    expect(JSON.parse(localStorage.getItem(IDX_KEY))).toHaveLength(300)
   })
 })

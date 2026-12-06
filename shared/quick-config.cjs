@@ -4,8 +4,8 @@ const fs = require('node:fs')
 const path = require('node:path')
 const localStore = require('./local-store.cjs')
 
-const PROVIDER_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/i
-const FORBIDDEN_PROVIDER_IDS = new Set(['__proto__', 'constructor', 'prototype'])
+const { originOf, keyKind } = localStore
+const isValidProviderId = id => localStore.isValidProviderId(id, 32)
 const MAX_PROVIDERS = 20
 const MAX_NAME_LEN = 40
 const MAX_MODEL_LEN = 120
@@ -35,18 +35,6 @@ const PROVIDER_PRESETS = [
   },
 ]
 
-function isValidProviderId(id) {
-  const s = String(id || '')
-  return PROVIDER_ID_RE.test(s) && !FORBIDDEN_PROVIDER_IDS.has(s)
-}
-
-function keyKind(value) {
-  if (typeof value !== 'string' || !value) return 'none'
-  if (value.startsWith('!')) return 'command'
-  if (/^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$/.test(value)) return 'env'
-  return 'literal'
-}
-
 function cleanString(value, maxLen) {
   const s = typeof value === 'string' ? value.trim() : ''
   if (!s || /[\r\n\0]/.test(s)) return ''
@@ -63,11 +51,6 @@ function normalizeBaseUrl(value) {
   const safe = localStore.isAllowedExternalUrl(value)
   if (!safe) return ''
   return safe.replace(/\/+$/, '')
-}
-
-// 端点的协议 + 域名 + 端口；用于判断更换 Base URL 时是否跨了 origin
-function originOf(url) {
-  try { return new URL(String(url || '')).origin } catch (_) { return '' }
 }
 
 function defaultProvider(preset) {
@@ -95,7 +78,7 @@ function normalizeProvider(id, raw, now) {
   const imageModel = cleanModel(src.imageModel) || (preset && preset.imageModel) || ''
   // 快速模式由本进程直接发起请求、不解析环境变量型凭证：$VAR / ${VAR} 视为未配置
   const apiKey = (typeof src.apiKey === 'string' && src.apiKey.length <= MAX_KEY_LEN
-    && !src.apiKey.startsWith('!') && keyKind(src.apiKey) !== 'env')
+    && !/[\r\n\0]/.test(src.apiKey) && !src.apiKey.startsWith('!') && keyKind(src.apiKey) !== 'env')
     ? src.apiKey.trim()
     : ''
   return {
@@ -130,7 +113,7 @@ function createQuickConfig(options) {
   function load() {
     const raw = readRaw()
     const saved = (raw && raw.providers && typeof raw.providers === 'object') ? raw.providers : null
-    const providers = {}
+    const providers = Object.create(null)
     // 首次使用：预置四个内置供应商（无 Key），用户只需补 Key
     const source = saved || {}
     for (const preset of PROVIDER_PRESETS) {
@@ -227,6 +210,7 @@ function createQuickConfig(options) {
     const providedKey = typeof apiKeyInput === 'string' && !!apiKeyInput.trim()
     if (providedKey) {
       const next = apiKeyInput.trim()
+      if (/[\r\n\0]/.test(next)) return { ok: false, error: 'API Key 不能包含换行或控制字符' }
       if (next.startsWith('!')) return { ok: false, error: '安全限制：不支持以 ! 开头的命令型凭证' }
       if (keyKind(next) === 'env') return { ok: false, error: '快速模式不支持环境变量型 Key，请直接填写 API Key' }
       if (next.length > MAX_KEY_LEN) return { ok: false, error: 'API Key 过长' }

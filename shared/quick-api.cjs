@@ -7,6 +7,8 @@ const net = require('node:net')
 
 const MAX_JSON_BYTES = 2 * 1024 * 1024
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024
+const MAX_SSE_LINE_BYTES = 4 * 1024 * 1024
+const RASTER_IMAGE_MIME = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif', 'image/avif'])
 const CONNECT_TIMEOUT_MS = 30 * 1000
 const IDLE_TIMEOUT_MS = 120 * 1000
 const TOTAL_TIMEOUT_MS = 10 * 60 * 1000
@@ -62,6 +64,7 @@ function isPrivateHost(hostname) {
     const a = +v4[1], b = +v4[2]
     return a === 0 || a === 10 || a === 127 || (a === 100 && b >= 64 && b <= 127)
       || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)
+      || (a === 198 && (b === 18 || b === 19)) || a >= 224
   }
   if (h.includes(':')) {
     if (h === '::' || h === '::1') return true
@@ -83,8 +86,8 @@ function isPrivateHost(hostname) {
     if (translatedHex) return isPrivateHost(toV4(parseInt(translatedHex[1], 16), parseInt(translatedHex[2], 16)))
     // NAT64（64:ff9b::/96、64:ff9b:1::/48）与 6to4（2002::/16）内嵌 IPv4，无法可靠确认公网归属
     if (/^64:ff9b:/.test(h) || /^2002:/.test(h)) return true
-    // fc00::/7 唯一本地、fe80::/10 链路本地、fec0::/10 站点本地
-    return /^f[cd]/.test(h) || /^fe[89ab]/.test(h) || /^fe[c-f]/.test(h)
+    // fc00::/7 唯一本地、fe80::/10 链路本地、fec0::/10 站点本地、ff00::/8 多播
+    return /^f[cd]/.test(h) || /^fe[89ab]/.test(h) || /^fe[c-f]/.test(h) || /^ff/.test(h)
   }
   return false
 }
@@ -214,7 +217,7 @@ function deltaText(content) {
   return ''
 }
 
-function createSseParser(onRecord) {
+function createSseParser(onRecord, maxLineBytes = MAX_SSE_LINE_BYTES) {
   let buf = ''
   const handleLine = line => {
     if (!line || line.startsWith(':')) return
@@ -234,13 +237,26 @@ function createSseParser(onRecord) {
         let line = buf.slice(0, idx)
         buf = buf.slice(idx + 1)
         if (line.endsWith('\r')) line = line.slice(0, -1)
+        if (line.length > maxLineBytes) {
+          buf = ''
+          onRecord({ error: '流式响应单行过大' })
+          return
+        }
         handleLine(line)
+      }
+      if (buf.length > maxLineBytes) {
+        buf = ''
+        onRecord({ error: '流式响应单行过大' })
       }
     },
     end() {
       if (buf) {
         const line = buf.endsWith('\r') ? buf.slice(0, -1) : buf
         buf = ''
+        if (line.length > maxLineBytes) {
+          onRecord({ error: '流式响应单行过大' })
+          return
+        }
         handleLine(line)
       }
     },
@@ -264,12 +280,23 @@ function requestOnce(provider, options, cb) {
   return req
 }
 
+function bindResGuards(res, done, key, mapErr) {
+  res.on('error', err => done({ ok: false, error: mapErr(err, key) }))
+  res.on('close', () => { if (!res.complete) done({ ok: false, error: '连接意外中断' }) })
+}
+
 function createQuickApi() {
   function listModels(provider) {
     return new Promise(resolve => {
       const key = provider && provider.apiKey
       let settled = false
-      const done = result => { if (!settled) { settled = true; resolve(result) } }
+      let timer = null
+      const done = result => {
+        if (settled) return
+        settled = true
+        if (timer) { clearTimeout(timer); timer = null }
+        resolve(result)
+      }
       let req
       try {
         req = requestOnce(provider, {
@@ -278,9 +305,17 @@ function createQuickApi() {
           headers: authHeaders(provider),
           onError: err => done({ ok: false, error: mapNetworkError(err, key) }),
         }, res => {
+          bindResGuards(res, done, key, mapNetworkError)
           let body = ''
           res.setEncoding('utf8')
-          res.on('data', c => { if (body.length < MAX_JSON_BYTES) body += c })
+          res.on('data', c => {
+            if (body.length + c.length > MAX_JSON_BYTES) {
+              done({ ok: false, error: '模型列表响应过大' })
+              try { req.destroy() } catch (_) {}
+              return
+            }
+            body += c
+          })
           res.on('end', () => {
             if (res.statusCode >= 200 && res.statusCode < 300) {
               try {
@@ -298,14 +333,14 @@ function createQuickApi() {
         })
       } catch (err) {
         done({ ok: false, error: mapNetworkError(err, key) })
-        return { cancel: () => {} }
+        return
       }
-      const timer = setTimeout(() => {
-        try { req.destroy() } catch (_) {}
-        done({ ok: false, error: '获取模型列表超时' })
-      }, 20 * 1000)
-      req.on('close', () => clearTimeout(timer))
-      return { cancel: () => { try { req.destroy() } catch (_) {} } }
+      if (!settled) {
+        timer = setTimeout(() => {
+          done({ ok: false, error: '获取模型列表超时' })
+          try { req.destroy() } catch (_) {}
+        }, 20 * 1000)
+      }
     })
   }
 
@@ -378,11 +413,18 @@ function createQuickApi() {
           onError: err => fail(mapNetworkError(err, key)),
         }, res => {
           clearTimeout(connectTimer)
+          if (settled) {
+            try { req.destroy() } catch (_) {}
+            return
+          }
           if (res.statusCode < 200 || res.statusCode >= 300) {
             let errBody = ''
             res.setEncoding('utf8')
+            res.on('error', err => fail(mapNetworkError(err, key)))
+            res.on('close', () => { if (!res.complete) fail('连接意外中断') })
             res.on('data', c => { if (errBody.length < MAX_JSON_BYTES) errBody += c })
             res.on('end', () => {
+              if (settled) return
               const errText = extractErrorMessage(errBody)
               // 部分兼容端点不接受 stream_options：去掉后重试一次
               if (res.statusCode === 400 && includeUsage && /stream_options|stream options/i.test(errText)) {
@@ -399,6 +441,11 @@ function createQuickApi() {
           bumpIdle()
           const parser = createSseParser(record => {
             if (settled) return
+            if (record.error) {
+              fail(record.error)
+              try { req.destroy() } catch (_) {}
+              return
+            }
             if (record.done) return finish({ aborted: false })
             const obj = record.data
             if (!obj || typeof obj !== 'object') return
@@ -427,6 +474,7 @@ function createQuickApi() {
             finish({ aborted: false })
           })
           res.on('error', err => fail(mapNetworkError(err, key)))
+          res.on('close', () => { if (!res.complete) fail('连接意外中断') })
         })
       } catch (err) {
         fail(mapNetworkError(err, key))
@@ -471,7 +519,13 @@ function createQuickApi() {
         stream: false,
       })
       let settled = false
-      const done = result => { if (!settled) { settled = true; resolve(result) } }
+      let timer = null
+      const done = result => {
+        if (settled) return
+        settled = true
+        if (timer) { clearTimeout(timer); timer = null }
+        resolve(result)
+      }
       let req
       try {
         req = requestOnce(provider, {
@@ -481,9 +535,17 @@ function createQuickApi() {
           body,
           onError: err => done({ ok: false, error: mapNetworkError(err, key) }),
         }, res => {
+          bindResGuards(res, done, key, mapNetworkError)
           let text = ''
           res.setEncoding('utf8')
-          res.on('data', c => { if (text.length < MAX_JSON_BYTES) text += c })
+          res.on('data', c => {
+            if (text.length + c.length > MAX_JSON_BYTES) {
+              done({ ok: false, error: '响应体过大' })
+              try { req.destroy() } catch (_) {}
+              return
+            }
+            text += c
+          })
           res.on('end', () => {
             if (res.statusCode >= 200 && res.statusCode < 300) {
               try {
@@ -502,11 +564,12 @@ function createQuickApi() {
         done({ ok: false, error: mapNetworkError(err, key) })
         return
       }
-      const timer = setTimeout(() => {
-        try { req.destroy() } catch (_) {}
-        done({ ok: false, error: '连接测试超时' })
-      }, 30 * 1000)
-      req.on('close', () => clearTimeout(timer))
+      if (!settled) {
+        timer = setTimeout(() => {
+          done({ ok: false, error: '连接测试超时' })
+          try { req.destroy() } catch (_) {}
+        }, 30 * 1000)
+      }
     })
   }
 
@@ -518,10 +581,16 @@ function createQuickApi() {
     return { ok: false, error: chatRes.error || listed.error || '连接测试失败' }
   }
 
-  function fetchBinary(url, key, lookup) {
+  function fetchBinary(url, key, lookup, onReq) {
     return new Promise(resolve => {
       let settled = false
-      const done = r => { if (!settled) { settled = true; resolve(r) } }
+      let timer = null
+      const done = r => {
+        if (settled) return
+        settled = true
+        if (timer) { clearTimeout(timer); timer = null }
+        resolve(r)
+      }
       let req
       try {
         req = requestOnce({ baseUrl: url, apiKey: '' }, {
@@ -531,27 +600,44 @@ function createQuickApi() {
           lookup,
           onError: err => done({ ok: false, error: mapNetworkError(err, key) }),
         }, res => {
+          bindResGuards(res, done, key, mapNetworkError)
           if (res.statusCode < 200 || res.statusCode >= 300) {
             // 消费响应体并释放连接，否则 keep-alive 与超时定时器会继续挂着
             try { res.resume() } catch (_) {}
             done({ ok: false, error: `下载生成图片失败（HTTP ${res.statusCode}）` })
             return
           }
+          const rawCt = String(res.headers['content-type'] || 'image/png').split(';')[0].trim().toLowerCase()
+          const mime = rawCt === 'image/jpg' ? 'image/jpeg' : rawCt
+          if (!RASTER_IMAGE_MIME.has(mime)) {
+            done({ ok: false, error: `不支持的图片响应类型：${mime || 'empty'}` })
+            try { req.destroy() } catch (_) {}
+            return
+          }
           const chunks = []
           let size = 0
           res.on('data', c => {
             size += c.length
-            if (size > MAX_IMAGE_BYTES) { try { req.destroy() } catch (_) {}; done({ ok: false, error: '生成图片过大' }); return }
+            if (size > MAX_IMAGE_BYTES) {
+              done({ ok: false, error: '生成图片过大' })
+              try { req.destroy() } catch (_) {}
+              return
+            }
             chunks.push(c)
           })
-          res.on('end', () => done({ ok: true, buffer: Buffer.concat(chunks), contentType: res.headers['content-type'] || '' }))
+          res.on('end', () => done({ ok: true, buffer: Buffer.concat(chunks), contentType: mime || 'image/png' }))
         })
+        if (onReq) onReq(req)
       } catch (err) {
         done({ ok: false, error: mapNetworkError(err, key) })
         return
       }
-      const timer = setTimeout(() => { try { req.destroy() } catch (_) {}; done({ ok: false, error: '下载生成图片超时' }) }, 60 * 1000)
-      req.on('close', () => clearTimeout(timer))
+      if (!settled) {
+        timer = setTimeout(() => {
+          done({ ok: false, error: '下载生成图片超时' })
+          try { req.destroy() } catch (_) {}
+        }, 60 * 1000)
+      }
     })
   }
 
@@ -569,9 +655,12 @@ function createQuickApi() {
       const size = String(o.size || '1024x1024')
       const body = JSON.stringify({ model, prompt, n, size, response_format: 'b64_json' })
       let settled = false
+      let timer = null
+      let activeReq = null
       const done = r => {
         if (settled) return
         settled = true
+        if (timer) { clearTimeout(timer); timer = null }
         ctl.cancel = null
         resolve(r)
       }
@@ -584,51 +673,63 @@ function createQuickApi() {
           body,
           onError: err => done({ ok: false, error: mapNetworkError(err, key) }),
         }, res => {
+          bindResGuards(res, done, key, mapNetworkError)
           let text = ''
           res.setEncoding('utf8')
-          res.on('data', c => { if (text.length < 64 * 1024 * 1024) text += c })
+          res.on('data', c => {
+            if (text.length + c.length > 64 * 1024 * 1024) {
+              done({ ok: false, error: '生图响应过大' })
+              try { req && req.destroy() } catch (_) {}
+              return
+            }
+            text += c
+          })
           res.on('end', async () => {
+            if (settled) return
             if (res.statusCode < 200 || res.statusCode >= 300) {
               done({ ok: false, status: res.statusCode, error: mapHttpError(res.statusCode, text, key) })
               return
             }
             let data
             try { data = JSON.parse(text) } catch (_) { done({ ok: false, error: '生图响应解析失败' }); return }
-            const items = Array.isArray(data.data) ? data.data : []
+            const items = (Array.isArray(data.data) ? data.data : []).slice(0, n)
             if (!items.length) { done({ ok: false, error: '供应商未返回图片' }); return }
             const images = []
             for (const item of items) {
+              if (settled) return
               const revisedPrompt = (item && item.revised_prompt) || ''
               if (item && typeof item.b64_json === 'string' && item.b64_json) {
-                const mime = 'image/png'
-                images.push({ dataUrl: `data:${mime};base64,${item.b64_json}`, revisedPrompt })
+                images.push({ dataUrl: 'data:image/png;base64,' + item.b64_json, revisedPrompt })
                 continue
               }
               if (item && typeof item.url === 'string' && /^https?:\/\//i.test(item.url)) {
                 const target = await resolveAllowedImageUrl(item.url, provider)
+                if (settled) return
                 if (!target.ok) { done({ ok: false, error: target.error }); return }
-                const bin = await fetchBinary(item.url, key, target.lookup)
+                const bin = await fetchBinary(item.url, key, target.lookup, r => { activeReq = r })
+                if (settled) return
                 if (!bin.ok) { done({ ok: false, error: bin.error }); return }
-                const mime = (bin.contentType || 'image/png').split(';')[0] || 'image/png'
-                images.push({ dataUrl: `data:${mime};base64,${bin.buffer.toString('base64')}`, revisedPrompt })
+                images.push({ dataUrl: `data:${bin.contentType};base64,${bin.buffer.toString('base64')}`, revisedPrompt })
               }
             }
             done(images.length ? { ok: true, images } : { ok: false, error: '供应商未返回可用图片' })
           })
         })
+        activeReq = req
       } catch (err) {
         done({ ok: false, error: mapNetworkError(err, key) })
         return
       }
       ctl.cancel = () => {
-        try { req.destroy() } catch (_) {}
         done({ ok: false, canceled: true })
+        try { if (activeReq) activeReq.destroy() } catch (_) {}
       }
-      const timer = setTimeout(() => {
-        try { req.destroy() } catch (_) {}
-        done({ ok: false, error: '生图超时（5 分钟）' })
-      }, IMAGE_TIMEOUT_MS)
-      req.on('close', () => clearTimeout(timer))
+      if (!settled) {
+        timer = setTimeout(() => {
+          done({ ok: false, error: '生图超时（5 分钟）' })
+          try { if (activeReq) activeReq.destroy() } catch (_) {}
+        }, IMAGE_TIMEOUT_MS)
+      }
     })
   }
 

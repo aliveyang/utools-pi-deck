@@ -37,7 +37,7 @@ const form = ref({ name: '', transport: 'stdio', command: '', args: '', url: '',
 const formBaseline = ref('')
 function formSnapshot() {
   const f = form.value
-  return JSON.stringify([f.name, f.transport, f.command, f.args, f.url, f.description, editingLocal.value])
+  return JSON.stringify([f.name, f.transport, f.command, f.args, f.url, f.description, !!f.local])
 }
 
 const cwd = computed(() => props.defaultCwd || '')
@@ -136,12 +136,13 @@ async function confirmSave() {
   try {
     const r = await window.piBridge.mcpSaveAsync(pending.input, cwd.value)
     if (!r || !r.ok) return emit('notify', (r && r.error) || '保存 MCP 失败')
-    // 从项目级改存到全局（或改名）时，清掉旧的项目条目，避免 .pi 配置继续覆盖全局
+    // 改名或切换作用域（项目级 <-> 全局）时清理旧配置，避免同名或跨作用域残留
     const oldName = editingName.value
-    if (editingLocal.value && oldName && (oldName !== pending.input.name || !pending.input.local)) {
-      const rm = await window.piBridge.mcpRemoveAsync(oldName, true, cwd.value)
+    const oldLocal = editingLocal.value
+    if (oldName && (oldName !== pending.input.name || oldLocal !== pending.input.local)) {
+      const rm = await window.piBridge.mcpRemoveAsync(oldName, oldLocal, cwd.value)
       if (!rm || !rm.ok || rm.removed === false) {
-        emit('notify', '已保存到全局，但项目级旧配置未能移除，请手动清理')
+        emit('notify', `已保存，但旧${oldLocal ? '项目级' : '全局'}配置未能移除，请手动清理`)
       }
     }
     emit('notify', 'MCP 服务器已保存')

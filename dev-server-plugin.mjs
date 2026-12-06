@@ -53,39 +53,7 @@ function filterDevFiles(files, safeCwd) {
 }
 
 function filterDevSkillPaths(skillPaths, safeCwd) {
-  if (!Array.isArray(skillPaths) || !skillPaths.length) return []
-  const roots = core.skillRoots ? core.skillRoots(safeCwd) : []
-  const realRoots = []
-  for (const r of roots) {
-    try { realRoots.push(core.fs.realpathSync(r)) } catch (_) {}
-  }
-  const discoveredDirs = new Set()
-  if (core.listSkills) {
-    try {
-      for (const sk of (core.listSkills(safeCwd) || [])) {
-        if (!sk || !sk.dir) continue
-        try {
-          const realSk = core.fs.realpathSync(sk.dir)
-          discoveredDirs.add(process.platform === 'win32' ? realSk.toLowerCase() : realSk)
-        } catch (_) {}
-      }
-    } catch (_) {}
-  }
-  const out = []
-  for (const raw of skillPaths) {
-    if (typeof raw !== 'string') continue
-    const s = raw.trim()
-    if (!s || s.startsWith('-') || /[\r\n\0]/.test(s)) continue
-    try {
-      const real = core.fs.realpathSync(s)
-      if (!core.fs.statSync(real).isDirectory()) continue
-      const normReal = process.platform === 'win32' ? real.toLowerCase() : real
-      if (realRoots.some(r => localStore.isPathWithinRoot(real, r)) || discoveredDirs.has(normReal)) {
-        out.push(real)
-      }
-    } catch (_) {}
-  }
-  return out
+  return core.filterAllowedSkillPaths(skillPaths, safeCwd)
 }
 
 function readJson(req) {
@@ -124,17 +92,17 @@ export function piDevApi() {
       server.middlewares.use('/__pideck/api', async (req, res) => {
         const url = new URL(req.url, 'http://localhost')
         const p = url.pathname.replace(/^\//, '')
-        // dev-only 安全：仅允许本机来源（Origin 校验浏览器请求）+ Host 校验（防 DNS rebinding）
-        const origin = req.headers.origin || ''
-        const localOriginRe = /^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/
-        if (origin && !localOriginRe.test(origin)) {
-          res.statusCode = 403; res.end('forbidden'); return
-        }
-        if (req.method === 'POST' && !localOriginRe.test(origin)) {
-          res.statusCode = 403; res.end('forbidden'); return
-        }
+        // dev-only 安全：仅允许同源 + 本机 Host（拦截任意跨端口页面）
         const host = String(req.headers.host || '').toLowerCase()
-        if (host && !/^(localhost|127\.0\.0\.1|\[::1\]|::1)(:\d+)?$/.test(host)) {
+        if (!host || !/^(localhost|127\.0\.0\.1|\[::1\]|::1)(:\d+)?$/.test(host)) {
+          res.statusCode = 403; res.end('forbidden'); return
+        }
+        const origin = String(req.headers.origin || '').toLowerCase()
+        const expectedOrigin = `http://${host}`
+        if (origin && origin !== expectedOrigin) {
+          res.statusCode = 403; res.end('forbidden'); return
+        }
+        if (req.method === 'POST' && origin !== expectedOrigin) {
           res.statusCode = 403; res.end('forbidden'); return
         }
 
@@ -203,6 +171,8 @@ export function piDevApi() {
         }
         if (p === 'run') {
           if (req.method !== 'POST') { res.statusCode = 405; res.end('method not allowed'); return }
+          const ct = String(req.headers['content-type'] || '').toLowerCase()
+          if (!ct.includes('application/json')) { res.statusCode = 415; res.end('unsupported media type'); return }
           let body = await readJson(req)
           if (body && body.__tooLarge) { res.statusCode = 413; res.end('payload too large'); return }
           const safeCwd = resolveDevCwd(body && body.cwd)
@@ -210,8 +180,25 @@ export function piDevApi() {
           let safeFiles = []
           try { safeFiles = filterDevFiles(body && body.files, safeCwd) }
           catch (e) { res.statusCode = 403; res.end(String(e.message || 'forbidden files')); return }
+          const rawTool = (body && body.tool && typeof body.tool === 'object') ? body.tool : {}
+          const READONLY_TOOLS = new Set(core.READ_TOOL_NAMES || ['read', 'grep', 'find', 'ls'])
+          const reqList = Array.isArray(rawTool.list) ? rawTool.list : []
+          const hasRiskyTool = reqList.some(n => !READONLY_TOOLS.has(n)) ||
+            (rawTool.mcp && rawTool.mcp !== 'off') ||
+            !!rawTool.ext || !!rawTool.trust
+          if (hasRiskyTool) {
+            res.statusCode = 403; res.end('dev 预览不支持写文件/命令/MCP/扩展/信任权限，请在 uTools 中运行'); return
+          }
           const nextTool = (body && body.tool && typeof body.tool === 'object')
-            ? { ...body.tool, skillPaths: filterDevSkillPaths(body.tool.skillPaths, safeCwd) }
+            ? {
+                ...rawTool,
+                list: reqList.filter(n => READONLY_TOOLS.has(n)),
+                mcp: 'off',
+                mcpServers: '',
+                ext: false,
+                trust: false,
+                skillPaths: filterDevSkillPaths(rawTool.skillPaths, safeCwd),
+              }
             : (body && body.tool)
           res.setHeader('Content-Type', 'text/event-stream; charset=utf-8')
           res.setHeader('Cache-Control', 'no-cache')
@@ -221,7 +208,21 @@ export function piDevApi() {
           const endStream = () => { if (!ended) { ended = true; res.end() } }
           let handle
           try {
-            handle = devRunner.run({ ...body, cwd: safeCwd, files: safeFiles, tool: nextTool }, {
+            handle = devRunner.run({
+              prompt: body && body.prompt,
+              model: body && body.model,
+              thinking: body && body.thinking,
+              systemPrompt: body && body.systemPrompt,
+              sessionId: body && body.sessionId,
+              groupId: body && body.groupId,
+              groupName: body && body.groupName,
+              promptPreview: body && body.promptPreview,
+              hasLocalHistory: !!(body && body.hasLocalHistory),
+              cwd: safeCwd,
+              files: safeFiles,
+              tool: nextTool,
+              extensions: [],
+            }, {
               onEvent: r => send('event', r),
               onText: d => send('text', d),
               onThinking: d => send('thinking', d),

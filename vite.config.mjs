@@ -1,7 +1,7 @@
 import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import { piDevApi } from './dev-server-plugin.mjs'
-import { copyFileSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { resolve, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -19,16 +19,9 @@ function copyCore() {
       for (const name of readdirSync(sharedDir)) {
         if (name.endsWith('.cjs')) copyFileSync(resolve(sharedDir, name), resolve(outDir, name))
       }
-      // 内置 pi 扩展（审批门等）随包分发，供 --extension 显式加载
-      try {
-        const extSrc = resolve(ROOT, 'public', 'extensions')
-        const extOut = resolve(ROOT, 'dist', 'extensions')
-        mkdirSync(extOut, { recursive: true })
-        for (const name of readdirSync(extSrc)) {
-          if (name.endsWith('.js')) copyFileSync(resolve(extSrc, name), resolve(extOut, name))
-        }
-      } catch (e) {
-        console.warn('[pideck-copy-core] 复制内置扩展失败：', e && e.message)
+      // Vite 已自动复制 public/extensions/*.js，这里仅校验审批门扩展是否到位
+      if (!existsSync(resolve(ROOT, 'dist', 'extensions', 'pideck-approval.js'))) {
+        console.warn('[pideck-copy-core] 缺少 dist/extensions/pideck-approval.js')
       }
       // 生产包去掉开发态入口
       const pjPath = resolve(ROOT, 'dist', 'plugin.json')
@@ -84,7 +77,7 @@ export default defineConfig({
   build: {
     modulePreload: false,   // 避免 polyfill 内联的 <script> 字符串破坏内联
     cssCodeSplit: false,
-    assetsInlineLimit: 100000000,
+    assetsInlineLimit: 8192,
     rolldownOptions: {
       output: {
         format: 'iife',

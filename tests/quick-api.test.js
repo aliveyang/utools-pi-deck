@@ -83,6 +83,66 @@ beforeAll(async () => {
         res.end(JSON.stringify({ data: [{ url: 'http://127.0.0.1:1/img.png' }] }))
         return
       }
+      if (url === '/bad.svg') {
+        res.writeHead(200, { 'content-type': 'image/svg+xml' })
+        res.end('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>')
+        return
+      }
+      if (url === '/svg/images/generations') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ data: [{ url: `http://127.0.0.1:${port}/bad.svg` }] }))
+        return
+      }
+      if (url === '/empty-ct.bin') {
+        res.writeHead(200, { 'content-type': '; charset=utf-8' })
+        res.end(Buffer.from('fake-bin'))
+        return
+      }
+      if (url === '/emptyct/images/generations') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ data: [{ url: `http://127.0.0.1:${port}/empty-ct.bin` }] }))
+        return
+      }
+      if (url === '/drop/models') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.write('{"data":')
+        setTimeout(() => { try { req.socket.destroy() } catch (_) {} }, 20)
+        return
+      }
+      if (url === '/drop-img.png') {
+        res.writeHead(200, { 'content-type': 'image/png' })
+        res.write('partial')
+        setTimeout(() => { try { req.socket.destroy() } catch (_) {} }, 20)
+        return
+      }
+      if (url === '/dropimg/images/generations') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ data: [{ url: `http://127.0.0.1:${port}/drop-img.png` }] }))
+        return
+      }
+      if (url === '/drop-sse/chat/completions') {
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        res.write(sseChunk({ choices: [{ delta: { content: 'hi' } }] }))
+        setTimeout(() => { try { req.socket.destroy() } catch (_) {} }, 20)
+        return
+      }
+      if (url === '/huge-line/chat/completions') {
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        res.write('data: ' + 'x'.repeat(4 * 1024 * 1024 + 128))
+        setTimeout(() => { try { res.end() } catch (_) {} }, 30)
+        return
+      }
+      if (url === '/many/images/generations') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({
+          data: [
+            { b64_json: Buffer.from('p1').toString('base64') },
+            { b64_json: Buffer.from('p2').toString('base64') },
+            { b64_json: Buffer.from('p3').toString('base64') },
+          ],
+        }))
+        return
+      }
       res.writeHead(404, { 'content-type': 'application/json' })
       res.end('{"error":{"message":"not found"}}')
     })
@@ -277,5 +337,56 @@ describe('quick-api', () => {
     }])
     expect(img[0].content).toEqual([{ type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }])
     expect(sanitizeMessages(Array.from({ length: 150 }, (_, i) => ({ role: 'user', content: String(i) })))).toHaveLength(100)
+  })
+
+  it('生图按 n 截断结果、拒绝 svg+xml 响应，且 isPrivateHost 拦截多播/保留网段', async () => {
+    const many = await api.generateImage(provider('/many'), { model: 'img-1', prompt: 'cat', n: 1 })
+    expect(many.ok).toBe(true)
+    expect(many.images).toHaveLength(1)
+
+    const svg = await api.generateImage(provider('/svg'), { model: 'img-1', prompt: 'cat', n: 1 })
+    expect(svg.ok).toBe(false)
+    expect(svg.error).toContain('不支持的图片响应类型')
+
+    expect(isPrivateHost('224.0.0.1')).toBe(true)
+    expect(isPrivateHost('240.0.0.1')).toBe(true)
+    expect(isPrivateHost('198.18.0.1')).toBe(true)
+    expect(isPrivateHost('ff02::1')).toBe(true)
+  })
+
+  it('拒绝空白 content-type（; charset=utf-8），并在对端中途断开连接时稳定收敛为失败', async () => {
+    const emptyCt = await api.generateImage(provider('/emptyct'), { model: 'img-1', prompt: 'cat', n: 1 })
+    expect(emptyCt.ok).toBe(false)
+    expect(emptyCt.error).toContain('不支持的图片响应类型')
+
+    const droppedList = await api.listModels(provider('/drop'))
+    expect(droppedList.ok).toBe(false)
+    expect(droppedList.error).toBeTruthy()
+
+    const droppedImg = await api.generateImage(provider('/dropimg'), { model: 'img-1', prompt: 'cat', n: 1 })
+    expect(droppedImg.ok).toBe(false)
+    expect(droppedImg.error).toBeTruthy()
+  })
+
+  it('2xx SSE 非正常断连立即报错，超长无换行 SSE 行触发长度保护', async () => {
+    const dropRes = await new Promise(resolve => {
+      let text = ''
+      api.chat(provider('/drop-sse'), { model: 'm1', messages: [{ role: 'user', content: 'hi' }] }, {
+        onText: d => { text += d },
+        onDone: () => resolve({ ok: true, text }),
+        onError: err => resolve({ ok: false, error: err, text }),
+      })
+    })
+    expect(dropRes.ok).toBe(false)
+    expect(dropRes.error).toMatch(/aborted|中断/)
+
+    const hugeRes = await new Promise(resolve => {
+      api.chat(provider('/huge-line'), { model: 'm1', messages: [{ role: 'user', content: 'hi' }] }, {
+        onDone: () => resolve({ ok: true }),
+        onError: err => resolve({ ok: false, error: err }),
+      })
+    })
+    expect(hugeRes.ok).toBe(false)
+    expect(hugeRes.error).toContain('单行过大')
   })
 })

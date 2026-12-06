@@ -1,7 +1,8 @@
 <script setup>
 // 单条消息渲染单元：隔离历史消息与流式末尾消息的响应式更新
-import { ref, computed, watch } from 'vue'
+import { ref, computed, watch, onUnmounted } from 'vue'
 import { formatText } from '../format.js'
+import { extractSubagents } from '../utils.js'
 import Icon from './Icon.vue'
 import SubagentCard from './SubagentCard.vue'
 
@@ -21,24 +22,55 @@ const toolsOpen = ref(false)
 const gitOpen = ref(false)
 const toolExpandedMap = ref({})
 const brokenImageMap = ref({})
+const brokenGenMap = ref({})
 const resolvedImages = ref({})
+const pendingImages = ref({})
 
-// 本地图片经主进程读取为 data URL：避免 file:// 在 uTools 渲染层被拦截
-function resolveLocalImages() {
+// 本地图片经主进程异步读取为 data URL：避免 file:// 在 uTools 渲染层被拦截，同时不阻塞主线程
+let imgReadSeq = 0
+async function resolveLocalImages() {
   const bridge = (typeof window !== 'undefined' && window.piBridge) ? window.piBridge : null
-  if (!bridge || !bridge.quickReadImage) return
+  const readAsync = bridge && (bridge.quickReadImageAsync || (bridge.quickReadImage ? p => Promise.resolve(bridge.quickReadImage(p)) : null))
+  if (!readAsync) return
   const paths = []
   const msg = props.msg || {}
   if (Array.isArray(msg.imagePaths)) paths.push(...msg.imagePaths)
   if (Array.isArray(msg.images)) {
     for (const img of msg.images) if (img && img.path) paths.push(img.path)
   }
-  for (const p of paths) {
-    if (!p || resolvedImages.value[p]) continue
-    try {
-      const url = bridge.quickReadImage(p)
-      if (url) resolvedImages.value = { ...resolvedImages.value, [p]: url }
-    } catch (_) {}
+  const missing = [...new Set(paths.filter(p => p && !resolvedImages.value[p]))]
+  const seq = ++imgReadSeq
+  if (!missing.length) return
+  const nextPending = { ...pendingImages.value }
+  for (const p of missing) nextPending[p] = true
+  pendingImages.value = nextPending
+  const entries = await Promise.all(missing.map(async p => {
+    try { return [p, await readAsync(p)] } catch (_) { return [p, ''] }
+  }))
+  if (seq !== imgReadSeq) return
+  const clearedPending = { ...pendingImages.value }
+  for (const p of missing) delete clearedPending[p]
+  pendingImages.value = clearedPending
+  const next = { ...resolvedImages.value }
+  let changed = false
+  const resolvedSet = new Set()
+  for (const [p, url] of entries) {
+    if (url) {
+      resolvedSet.add(p)
+      if (next[p] !== url) { next[p] = url; changed = true }
+    }
+  }
+  if (changed) resolvedImages.value = next
+  if (resolvedSet.size && Array.isArray(msg.imagePaths)) {
+    const nextBroken = { ...brokenImageMap.value }
+    let brokenChanged = false
+    msg.imagePaths.forEach((p, idx) => {
+      if (resolvedSet.has(p) && nextBroken[idx]) {
+        delete nextBroken[idx]
+        brokenChanged = true
+      }
+    })
+    if (brokenChanged) brokenImageMap.value = nextBroken
   }
 }
 
@@ -48,37 +80,17 @@ watch(() => props.msg, () => {
   gitOpen.value = false
   toolExpandedMap.value = {}
   brokenImageMap.value = {}
+  brokenGenMap.value = {}
   resolvedImages.value = {}
+  pendingImages.value = {}
   resolveLocalImages()
 }, { immediate: true })
 
+onUnmounted(() => { ++imgReadSeq })
+
 const renderedHtml = computed(() => formatText((props.msg && props.msg.text) || ''))
 
-function resultText(value) {
-  if (value == null) return ''
-  if (typeof value === 'string') return value
-  if (Array.isArray(value.content)) {
-    return value.content.map(x => (x && typeof x.text === 'string' ? x.text : '')).filter(Boolean).join('\n')
-  }
-  try { return JSON.stringify(value, null, 2) } catch (_) { return String(value) }
-}
-const subagents = computed(() => {
-  const out = []
-  for (const t of (props.msg.tools || [])) {
-    if (!t || t.name !== 'subagent') continue
-    const text = resultText(t.result)
-    let status = 'running'
-    if (t.result != null) status = t.isError ? 'error' : (/已取消/.test(text) ? 'cancelled' : 'done')
-    else if (!(props.running && props.isLast)) status = 'stopped'
-    out.push({
-      id: t.id || ('sub-' + out.length),
-      task: (t.args && (t.args.task || t.args.prompt)) || '',
-      status,
-      result: text,
-    })
-  }
-  return out
-})
+const subagents = computed(() => extractSubagents(props.msg.tools, props.running && props.isLast))
 
 const thinkOpen = computed(() => {
   if (thinkManualOpen.value !== null) return thinkManualOpen.value
@@ -103,6 +115,7 @@ function imageSrc(p) {
   if (!p) return ''
   if (resolvedImages.value[p]) return resolvedImages.value[p]
   if (/^(data:|https?:|file:)/.test(p)) return p
+  if (pendingImages.value[p]) return ''
   const clean = String(p).replace(/\\/g, '/').replace(/^\/+/, '')
   return 'file:///' + encodeURI(clean).replace(/#/g, '%23').replace(/\?/g, '%3F')
 }
@@ -112,6 +125,8 @@ function genImageSrc(img) {
 }
 function isImageBroken(pi) { return !!brokenImageMap.value[pi] }
 function markImageBroken(pi) { brokenImageMap.value[pi] = true }
+function isGenBroken(i) { return !!brokenGenMap.value[i] }
+function markGenBroken(i) { brokenGenMap.value[i] = true }
 
 function toolPillText(m) {
   const list = m.tools || []
@@ -155,7 +170,7 @@ const typingText = () => props.runPhase === 'spawning' ? '正在启动引擎…'
             <div v-if="isImageBroken(pi)" class="img-missing" title="原图已清理或仅保存在发送设备">
               <span>图片不可用</span>
             </div>
-            <img v-else :src="imageSrc(p)" alt="图片" title="点击放大" @click="emit('preview', imageSrc(p))" @error="markImageBroken(pi)" />
+            <img v-else-if="imageSrc(p)" :src="imageSrc(p)" alt="图片" title="点击放大" @click="emit('preview', imageSrc(p))" @error="markImageBroken(pi)" />
           </template>
         </div>
         <div v-if="msg.fileNames && msg.fileNames.length" class="msg-files">
@@ -221,11 +236,16 @@ const typingText = () => props.runPhase === 'spawning' ? '正在启动引擎…'
         <div v-if="msg.text" class="turn-text" v-html="renderedHtml" @click="onTextClick"></div>
         <div v-if="msg.images && msg.images.length" class="gen-grid">
           <div v-for="(img, i) in msg.images" :key="i" class="gen-item">
+            <div v-if="isGenBroken(i)" class="img-missing gen-missing" title="原图已清理或仅保存在生成设备">
+              <span>图片已失效</span>
+            </div>
             <img
+              v-else-if="genImageSrc(img)"
               :src="genImageSrc(img)" alt="生成图片" title="点击放大"
               @click="emit('preview', genImageSrc(img))"
+              @error="markGenBroken(i)"
             />
-            <div class="gen-actions">
+            <div v-if="!isGenBroken(i)" class="gen-actions">
               <button class="action-btn" @click="emit('copyImage', img)"><Icon name="copy" :size="11" />复制</button>
               <button class="action-btn" @click="emit('saveImage', img)"><Icon name="download" :size="11" />另存为</button>
             </div>
@@ -249,6 +269,7 @@ const typingText = () => props.runPhase === 'spawning' ? '正在启动引擎…'
 .gen-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; margin-top: 8px; }
 .gen-item { border: 1px solid var(--line-2); border-radius: 8px; overflow: hidden; background: var(--surface); }
 .gen-item img { display: block; width: 100%; height: auto; cursor: zoom-in; }
+.gen-missing { width: 100%; min-height: 96px; }
 .gen-actions { display: flex; gap: 4px; padding: 4px 6px; border-top: 1px solid var(--line); }
 .gen-actions .action-btn { display: inline-flex; align-items: center; gap: 4px; font-size: 10.5px; color: var(--ink-3); padding: 2px 6px; border-radius: 4px; }
 .gen-actions .action-btn:hover { color: var(--accent); background: var(--surface-2); }

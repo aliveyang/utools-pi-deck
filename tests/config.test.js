@@ -258,4 +258,10 @@ describe('config', () => {
     // 仍在预设 origin 下仅改路径：可直接保存
     expect(cfg.save({ provider: 'moonshot', baseUrl: 'https://api.moonshot.cn/v2', api: 'openai-completions', modelId: 'm' }).ok).toBe(true)
   })
+
+  it('拒绝包含换行或控制字符的 apiKey', () => {
+    const cfg = createConfig({ agentDir: dir })
+    expect(cfg.save({ provider: 'deepseek', apiKey: 'sk-1\r\nX: 1', modelId: 'deepseek-chat' }).ok).toBe(false)
+    expect(cfg.save({ provider: 'deepseek', apiKey: 'sk-1\0bad', modelId: 'deepseek-chat' }).ok).toBe(false)
+  })
 })

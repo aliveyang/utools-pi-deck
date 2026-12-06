@@ -58,4 +58,16 @@ describe('pideck-approval 审批门扩展', () => {
       .toEqual({ block: true, reason: 'PiDeck 未连接审批界面，已阻止高风险工具' })
     expect(await toolCall({ toolName: 'mcp__fs__write_file', input: {} }, { hasUI: false, ui: { select: async () => '允许本次' } })).toMatchObject({ block: true })
   })
+
+  it('白名单外的未知扩展自定义工具同样需要审批并在无界面时阻止', async () => {
+    const q = []
+    const ctx = { hasUI: true, ui: { select: async msg => { q.push(msg); return '拒绝' } } }
+    const toolCall = toolCallWith(async () => '拒绝')
+    expect(await toolCall({ toolName: 'custom_deploy', input: { target: 'prod' } }, ctx))
+      .toEqual({ block: true, reason: '用户拒绝了本次工具调用' })
+    expect(q[0]).toContain('[tool:custom_deploy]')
+    expect(q[0]).toContain('prod')
+    expect(await toolCall({ toolName: 'custom_deploy', input: {} }, { hasUI: false, ui: { select: async () => '允许本次' } }))
+      .toEqual({ block: true, reason: 'PiDeck 未连接审批界面，已阻止高风险工具' })
+  })
 })

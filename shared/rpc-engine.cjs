@@ -133,8 +133,11 @@ function createRpcEngine(deps = {}) {
     // 分组/会话模型：启动即带上，避免依赖 set_model（pi 的 set_model 需要 provider+modelId）
     const wantModel = typeof f.model === 'string' ? f.model.trim() : ''
     if (wantModel && !wantModel.startsWith('-') && !/[\r\n\0]/.test(wantModel)) args.push('--model', wantModel)
+    const subTools = core.subagentToolsFor ? core.subagentToolsFor(f.tool).join(',') : ''
     const child = spawn(node, args, {
-      cwd: core.effectiveCwd(cwd), windowsHide: true,
+      cwd: core.effectiveCwd(cwd),
+      env: { ...process.env, PIDECK_SUBAGENT_TOOLS: subTools },
+      windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     })
     // 进程退出后写入会异步触发 EPIPE error 事件，不监听会抛到 preload 进程
@@ -248,13 +251,17 @@ function createRpcEngine(deps = {}) {
           : { type: 'set_model', model: wantModel }
         await send(entry, cmd)
           .then(() => { entry.curModel = wantModel })
-          .catch(() => {})
+          .catch(err => {
+            try { console.warn('[PiDeck] set_model 失败:', wantModel, String((err && err.message) || err)) } catch (_) {}
+          })
       }
       const wantThinking = o.thinking || entry.defaultThinking
       if (wantThinking && wantThinking !== entry.curThinking) {
         await send(entry, { type: 'set_thinking_level', level: wantThinking })
           .then(() => { entry.curThinking = wantThinking })
-          .catch(() => {})
+          .catch(err => {
+            try { console.warn('[PiDeck] set_thinking_level 失败:', wantThinking, String((err && err.message) || err)) } catch (_) {}
+          })
       }
     }
 

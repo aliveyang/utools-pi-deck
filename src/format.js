@@ -5,7 +5,7 @@ export function formatText(text) {
   const codeBlocks = []
   let s = String(text)
     // 清理内部占位符哨兵字符，防止原文伪造占位符突破 HTML 属性/标签边界
-    .replace(/[\u0000\u0001]/g, '')
+    .replace(/[\u0000\u0001\u0002]/g, '')
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;')
     // 代码块先抽成占位符，避免内部内容被后续行内规则改写；若有围栏语言名行则剥离
     .replace(/```(?:[^\n`]*\r?\n)?([\s\S]*?)```/g, (_, code) => {
@@ -18,9 +18,14 @@ export function formatText(text) {
     inlineCodes.push(code)
     return `\u0001IC${inlineCodes.length - 1}\u0001`
   })
-  // 链接 [text](url)：仅 http/https，排除空白、括号、引号及控制字符；并拦截已转义的引号实体
-  s = s.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)"'\x00-\x1f]+)\)/g,
-    (full, t, url) => (/&(?:quot|#39);/i.test(url) ? full : `<a href="${url}" class="md-link" rel="noopener">${t}</a>`))
+  // 链接 [text](url)：先替换并抽成占位符，避免 URL 内的 ** 被加粗正则破坏；
+  // 仅放行 http/https，排除空白、括号、引号及控制字符，并拦截已转义的引号实体
+  const links = []
+  s = s.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)"'\x00-\x1f]+)\)/g, (full, t, url) => {
+    if (/&(?:quot|#39);/i.test(url)) return full
+    links.push(`<a href="${url}" class="md-link" rel="noopener">${t}</a>`)
+    return `\u0002LNK${links.length - 1}\u0002`
+  })
   // 无序列表（保留末尾换行边界，避免吞掉紧邻其后的标题行首）
   s = s.replace(/(?:^|\n)((?:[ \t]*[-*+] .*(?:\n|$))+)/g, (_, block) => {
     const items = block.trim().split(/\n/).map(l => `<li>${l.replace(/^[ \t]*[-*+] /, '').trim()}</li>`).join('')
@@ -37,8 +42,9 @@ export function formatText(text) {
     .replace(/^## (.+)$/gm, '<h2>$1</h2>')
     .replace(/^# (.+)$/gm, '<h1>$1</h1>')
     .replace(/\n/g, '<br>')
-  // 还原代码块（带显式复制按钮，保留原始换行）与行内代码
+  // 还原代码块（带显式复制按钮，保留原始换行）、行内代码与链接
   s = s
+    .replace(/\u0002LNK(\d+)\u0002/g, (_, i) => links[+i] || '')
     .replace(/\u0000CODE(\d+)\u0000/g, (_, i) =>
       `<div class="code-block"><button type="button" class="code-copy-btn" data-copy-code="1">复制</button><pre><code>${codeBlocks[+i] || ''}</code></pre></div>`)
     .replace(/\u0001IC(\d+)\u0001/g, (_, i) => `<code>${inlineCodes[+i] || ''}</code>`)

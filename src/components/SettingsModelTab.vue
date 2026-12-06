@@ -109,8 +109,8 @@ function loadCfg() {
       if (cur === cfgProvider.value && cfg.value.defaultModel) cfgModelId.value = cfg.value.defaultModel
     }
     syncProviderFields()
-    loadCfgModels()
     markCfgClean()
+    loadCfgModels()
   } catch (e) {
     cfg.value = { ok: false, error: String(e.message || e) }
   }
@@ -133,19 +133,24 @@ function syncProviderFields() {
 async function loadCfgModels(force = false) {
   if (!window.piBridge || !window.piBridge.listModelsAsync) return
   const requestedId = cfgIsCustomTemplate.value ? cfgCustomId.value.trim() : cfgProvider.value
+  const snapBefore = cfgSnapshot()
+  const wasClean = !isDirty()
   try {
     const all = await window.piBridge.listModelsAsync(force ? { force: true } : undefined)
     const currentId = cfgIsCustomTemplate.value ? cfgCustomId.value.trim() : cfgProvider.value
     if (requestedId !== currentId) return
     cfgModels.value = currentId ? (all || []).filter(m => m.provider === currentId) : []
-    if (!cfgModelId.value && !cfgIsCustomTemplate.value && mergedModels.value.length) {
+    const userUnchanged = cfgSnapshot() === snapBefore
+    if (userUnchanged && !cfgModelId.value && !cfgIsCustomTemplate.value && mergedModels.value.length) {
       cfgModelId.value = mergedModels.value[0]
+      if (wasClean) markCfgClean()
+    } else if (wasClean && userUnchanged) {
+      markCfgClean()
     }
-    markCfgClean()
   } catch (_) {
     const currentId = cfgIsCustomTemplate.value ? cfgCustomId.value.trim() : cfgProvider.value
     if (requestedId === currentId) cfgModels.value = []
-    markCfgClean()
+    if (wasClean && cfgSnapshot() === snapBefore) markCfgClean()
   }
 }
 
@@ -414,8 +419,6 @@ defineExpose({ isDirty })
 
 <style scoped>
 .pane { display: flex; flex-direction: column; gap: 9px; }
-.field-label { font-size: 11px; color: var(--ink-3); margin-top: 6px; }
-.field-label:first-child { margin-top: 0; }
 .cfg-status {
   display: flex; align-items: center; gap: 8px; padding: 8px 10px;
   background: var(--surface); border-radius: var(--r-sm);
