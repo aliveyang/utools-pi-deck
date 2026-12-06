@@ -78,6 +78,11 @@ function keyKind(value) {
   return 'literal'
 }
 
+// 端点的协议 + 域名 + 端口；用于判断更换 Base URL 时是否跨了 origin
+function originOf(url) {
+  try { return new URL(String(url || '')).origin } catch (_) { return '' }
+}
+
 function writeJsonAtomic(file, data) {
   if (!localStore.writeJsonAtomic(file, data, { pretty: true, mode: 0o600 })) {
     throw new Error(`写入 ${path.basename(file)} 失败`)
@@ -231,6 +236,13 @@ function createConfig(options) {
       if (apiKey) cur.apiKey = apiKey
       if (!cur.name) cur.name = preset.name
     } else {
+      // 更换端点的协议 / 域名 / 端口时不沿用旧 Key，避免已保存的 Key 被发往新的地址
+      // （旧条目可能没有 baseUrl：此时按预设端点判断）
+      const prevBase = cur.baseUrl || (preset && preset.baseUrl) || ''
+      if (!apiKey && prevBase && keyKind(cur.apiKey) === 'literal' && cur.apiKey !== provider
+        && originOf(baseUrl) !== originOf(prevBase)) {
+        return { ok: false, error: 'Base URL 的协议、域名或端口已变更，请重新填写 API Key（已保存的 Key 不会发往新地址）' }
+      }
       cur.name = displayName || (preset && preset.name) || modelName || cur.name || provider
       cur.baseUrl = baseUrl
       cur.api = api

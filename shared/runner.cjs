@@ -25,6 +25,41 @@ function isRiskTool(name) {
   return !defaultCore.READ_TOOL_NAMES.includes(String(name || ''))
 }
 
+// 工具结果的规模（字符数），审计只记长度不记正文。
+// 大对象不做全量 JSON.stringify：按节点数 / 字符预算遍历估算，避免 MB 级结果阻塞主线程。
+const RESULT_SCAN_NODES = 20000
+const RESULT_SCAN_CHARS = 1024 * 1024
+function resultSize(value) {
+  if (value == null) return 0
+  if (typeof value === 'string') return value.length
+  let total = 0
+  let nodes = 0
+  const walk = (v, depth) => {
+    if (nodes >= RESULT_SCAN_NODES || total >= RESULT_SCAN_CHARS || depth > 12) return
+    nodes++
+    if (v == null) return
+    const t = typeof v
+    if (t === 'string') { total += v.length; return }
+    if (t === 'number' || t === 'boolean' || t === 'bigint') { total += 8; return }
+    if (Array.isArray(v)) {
+      for (let i = 0; i < v.length; i++) {
+        walk(v[i], depth + 1)
+        if (nodes >= RESULT_SCAN_NODES || total >= RESULT_SCAN_CHARS) return
+      }
+      return
+    }
+    if (t === 'object') {
+      for (const k of Object.keys(v)) {
+        total += k.length + 2
+        walk(v[k], depth + 1)
+        if (nodes >= RESULT_SCAN_NODES || total >= RESULT_SCAN_CHARS) return
+      }
+    }
+  }
+  try { walk(value, 0) } catch (_) { return total }
+  return total
+}
+
 function createRunner(deps = {}) {
   const core = deps.core || defaultCore
   const rpcEngine = deps.rpcEngine || null
@@ -68,19 +103,23 @@ function createRunner(deps = {}) {
       ...h,
       onUsage: u => { usage = u; h.onUsage && h.onUsage(u) },
       onQueue: info => { h.onQueue && h.onQueue(info) },
-      onTool: (phase, name, payload, id) => {
+      onTool: (phase, name, payload, id, meta) => {
         const key = id || ('name:' + name)
         if (phase === 'start') {
           started.set(key, { args: payload, ts: Date.now() })
         } else {
           const s = started.get(key) || {}
           started.delete(key)
+          // 审计只落定位信息与结果规模：args 由 audit.cjs 摘要化，result 正文不落盘
           auditRecord({
             type: 'tool', ...base, engine: ctx.engine, risk: isRiskTool(name),
-            tool: { name, args: s.args, result: payload, durationMs: s.ts ? Date.now() - s.ts : 0 },
+            tool: {
+              name, args: s.args, resultChars: resultSize(payload),
+              isError: !!(meta && meta.isError), durationMs: s.ts ? Date.now() - s.ts : 0,
+            },
           })
         }
-        h.onTool && h.onTool(phase, name, payload, id)
+        h.onTool && h.onTool(phase, name, payload, id, { isError: !!(meta && meta.isError), durationMs: Number(meta && meta.durationMs) || 0 })
       },
       onDone: payload => {
         if (finished) return

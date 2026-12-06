@@ -2,7 +2,7 @@
 import { ref, reactive, computed, onMounted, onUnmounted, nextTick, watch } from 'vue'
 import { loadGroups, saveGroups, saveActiveId, loadDrafts, saveDrafts, TOOL_PRESETS } from './groups.js'
 import { readCacheMetaAsync, readLocalAsync, writeCache, loadPrefsBundle, savePrefsBundle, savePrefsPatch } from './storage.js'
-import { isRiskyTool, activeRiskSummary, toolSummary, sendKeyLabel } from './constants.js'
+import { isRiskyTool, activeRiskSummary, toolSummary, sendKeyLabel, PI_INSTALL_CMD, parseApprovalTitle } from './constants.js'
 import { loadQuickGroups, saveQuickGroups, normalizeQuickGroup, resolveQuickModel } from './quick/groups.js'
 import Icon from './components/Icon.vue'
 import Sidebar from './components/Sidebar.vue'
@@ -162,8 +162,49 @@ const legacyReadOnly = ref(false)
 function openDrawer(tab) {
   drawerTab.value = tab || 'context'
   drawerOpen.value = true
+  if (drawerTab.value === 'files') refreshFiles()
 }
-function closeDrawer() { drawerOpen.value = false }
+function closeDrawer() { drawerOpen.value = false; resetFilePanel() }
+function switchDrawerTab(tab) {
+  drawerTab.value = tab || 'context'
+  if (drawerTab.value !== 'files') closeFilePreview()
+  else refreshFiles()
+}
+const filePreview = ref(null)
+let filePreviewSeq = 0
+async function previewWorkspaceFile(rel) {
+  if (!window.piBridge || !window.piBridge.readWorkspaceFile) return showToast('当前环境不支持文件预览')
+  const seq = ++filePreviewSeq
+  filePreview.value = { path: rel, loading: true, text: '', error: '' }
+  try {
+    const r = await window.piBridge.readWorkspaceFile(effectiveGroupCwd(activeGroup.value), rel)
+    if (seq !== filePreviewSeq) return
+    filePreview.value = r && r.ok
+      ? { path: rel, loading: false, text: r.text, size: r.size, error: '' }
+      : { path: rel, loading: false, text: '', error: (r && r.error) || '读取失败' }
+  } catch (e) {
+    if (seq !== filePreviewSeq) return
+    filePreview.value = { path: rel, loading: false, text: '', error: String((e && e.message) || e) }
+  }
+}
+function closeFilePreview() {
+  filePreviewSeq++
+  filePreview.value = null
+}
+// 文件面板整体失效：切分组 / 切换工作区 / 关闭抽屉时调用，
+// 同时递增请求序号，丢弃在途的文件列表与预览请求，避免旧工作区结果回填。
+function resetFilePanel() {
+  filesReqSeq++
+  files.value = []
+  filesLoading.value = false
+  closeFilePreview()
+  // 抽屉正停在「文件」页时，用新工作区重新拉取，避免清空后一直显示空列表
+  if (drawerOpen.value && drawerTab.value === 'files' && mode.value === 'workbench') refreshFiles()
+}
+function revealWorkspacePath(rel) {
+  if (!window.piBridge || !window.piBridge.revealWorkspacePath) return showToast('当前环境不支持打开文件夹')
+  if (!window.piBridge.revealWorkspacePath(effectiveGroupCwd(activeGroup.value), rel || '')) showToast('无法打开该位置')
+}
 function continueLegacy() {
   legacyReadOnly.value = false
   showToast('将从新上下文继续；历史记录保持只读')
@@ -253,7 +294,7 @@ const {
     if (errorMsg.value && errorMsg.value.includes('尚未在本机授权')) errorMsg.value = ''
     loadSkillsAsync()
     loadTemplates()
-    files.value = []
+    resetFilePanel()
     maybePrewarmRpc()
   },
 })
@@ -524,11 +565,15 @@ function finalizeRun(sessionId, aborted, error) {
   if (session && session.mode === 'workbench' && state.gitSnapshot && state.assistant &&
       window.piBridge && window.piBridge.gitSummary) {
     const assistant = state.assistant
-    window.piBridge.gitSummary(state.cwd || effectiveGroupCwd(activeGroup.value), state.gitSnapshot)
+    const gitCwd = state.cwd || effectiveGroupCwd(activeGroup.value)
+    // gitSummary 是同步桥接方法，先包一层 Promise，避免直接 .then 抛 TypeError
+    Promise.resolve()
+      .then(() => window.piBridge.gitSummary(gitCwd, state.gitSnapshot))
       .then(summary => {
         if (!summary || !summary.ok || !summary.files || !summary.files.length) return
         assistant.gitChanges = summary
         assistant.gitSnapshot = state.gitSnapshot
+        assistant.gitCwd = gitCwd
         updateSession(session.id, { messages: session.messages })
       })
       .catch(() => {})
@@ -574,7 +619,8 @@ function toolText(value) {
 const currentChangeMsg = computed(() => {
   const msgs = (currentSession.value && currentSession.value.messages) || []
   for (let i = msgs.length - 1; i >= 0; i--) {
-    if (msgs[i] && msgs[i].gitChanges) return msgs[i]
+    if (!msgs[i] || msgs[i].role !== 'assistant') continue
+    return msgs[i].gitChanges ? msgs[i] : null
   }
   return null
 })
@@ -808,7 +854,7 @@ function onEsc() {
     return
   }
   if (showHistory.value) { showHistory.value = false; return }
-  if (drawerOpen.value) { drawerOpen.value = false; return }
+  if (drawerOpen.value) { drawerOpen.value = false; resetFilePanel(); return }
   if (pendingRiskConfirm.value) { pendingRiskConfirm.value = false; return }
   if (composerEl.value && composerEl.value.hasOpenMenu()) { composerEl.value.closeMenus(); return }
 }
@@ -879,6 +925,7 @@ onMounted(() => {
   composerEl.value && composerEl.value.focusInput()
   requestAnimationFrame(() => { composerEl.value && composerEl.value.focusInput() })
   window.addEventListener('keydown', onGlobalKey)
+  window.addEventListener('pideck:workbench-save-failed', onWorkbenchSaveFailed)
   document.addEventListener('visibilitychange', onVisibilityChange)
   window.addEventListener('beforeunload', onBeforeUnload)
   initialMountDone = true
@@ -1001,6 +1048,7 @@ onUnmounted(() => {
   syncDraftInMemory()
   flushDraft()
   window.removeEventListener('keydown', onGlobalKey)
+  window.removeEventListener('pideck:workbench-save-failed', onWorkbenchSaveFailed)
   document.removeEventListener('visibilitychange', onVisibilityChange)
   window.removeEventListener('beforeunload', onBeforeUnload)
   window.removeEventListener('pideck:enter', onEnterEvent)
@@ -1009,6 +1057,11 @@ onUnmounted(() => {
 
 function onGlobalKey(e) {
   if (e.key === 'Escape' && !e.defaultPrevented) onEsc()
+}
+
+function onWorkbenchSaveFailed(e) {
+  const id = e && e.detail && e.detail.id
+  showToast(`工作台会话本地保存失败，已暂存在内存${id ? `（${id}）` : ''}；请检查磁盘空间或目录权限`)
 }
 
 const historySessions = ref([])
@@ -1092,72 +1145,21 @@ function saveGeneratedImage(img) {
   }
 }
 
-// Git 回滚：二次点击确认，回滚前展示目标路径
-const rollbackPending = ref('')
-function rollbackFile({ msg, path: rel }) {
-  if (!msg || !msg.gitSnapshot) return showToast('缺少本轮快照，无法回滚')
-  if (!window.piBridge || !window.piBridge.gitRollbackFile) return showToast('当前环境不支持回滚')
-  const key = ((currentSession.value && currentSession.value.id) || '') + ':' + rel
-  if (rollbackPending.value !== key) {
-    rollbackPending.value = key
-    return showToast('再次点击确认回滚：' + rel)
-  }
-  rollbackPending.value = ''
-  const r = window.piBridge.gitRollbackFile(effectiveGroupCwd(activeGroup.value), msg.gitSnapshot, rel)
-  try {
-    if (window.piBridge.auditRollback) {
-      window.piBridge.auditRollback({
-        sessionId: currentSession.value ? currentSession.value.id : '',
-        cwd: effectiveGroupCwd(activeGroup.value),
-        scope: 'file',
-        files: [rel],
-        ok: !!(r && r.ok),
-        action: (r && r.action) || '',
-      })
-    }
-  } catch (_) {}
-  if (r && r.ok) showToast(r.action === 'trashed' ? '已移入回收目录：' + rel : '已回滚：' + rel)
-  else showToast('回滚失败：' + ((r && r.error) || '未知错误'))
-}
-function rollbackRound(msg) {
-  if (!msg || !msg.gitSnapshot || !msg.gitChanges) return showToast('缺少本轮快照，无法回滚')
-  if (!window.piBridge || !window.piBridge.gitRollbackRound) return showToast('当前环境不支持回滚')
-  const key = ((currentSession.value && currentSession.value.id) || '') + ':round'
-  if (rollbackPending.value !== key) {
-    rollbackPending.value = key
-    return showToast('再次点击确认回滚本轮全部文件变更')
-  }
-  rollbackPending.value = ''
-  const paths = (msg.gitChanges.files || []).map(f => f.path)
-  const r = window.piBridge.gitRollbackRound(effectiveGroupCwd(activeGroup.value), msg.gitSnapshot, paths)
-  try {
-    if (window.piBridge.auditRollback) {
-      window.piBridge.auditRollback({
-        sessionId: currentSession.value ? currentSession.value.id : '',
-        cwd: effectiveGroupCwd(activeGroup.value),
-        scope: 'round',
-        files: paths,
-        ok: !!(r && r.ok),
-        action: 'round',
-      })
-    }
-  } catch (_) {}
-  if (r && r.ok) showToast('已回滚本轮 ' + paths.length + ' 个文件')
-  else showToast('回滚失败：' + ((r && r.error) || '部分文件未能恢复'))
-}
 let filesReqSeq = 0
 async function refreshFiles() {
   if (!window.piBridge || !window.piBridge.listFilesAsync) return
   const seq = ++filesReqSeq
   const cwd = effectiveGroupCwd(activeGroup.value)
+  // 请求返回时若工作区已切换（或已被 resetFilePanel 失效），丢弃结果，避免旧工作区列表回填
+  const isCurrent = () => seq === filesReqSeq && cwd === effectiveGroupCwd(activeGroup.value)
   filesLoading.value = true
   try {
     const list = await window.piBridge.listFilesAsync(cwd)
-    if (seq === filesReqSeq) files.value = list || []
+    if (isCurrent()) files.value = list || []
   } catch (_) {
-    if (seq === filesReqSeq) files.value = []
+    if (isCurrent()) files.value = []
   } finally {
-    if (seq === filesReqSeq) filesLoading.value = false
+    if (isCurrent()) filesLoading.value = false
   }
 }
 function refreshSessions() {
@@ -1205,7 +1207,7 @@ function handleEnter(action, opts) {
   pendingRiskConfirm.value = false
   pendingRegenerate = false
   historyFallbackNotified = false
-  files.value = []
+  resetFilePanel()
   if (!deferIo) refreshSessions()
   resetPaging()
   showHistory.value = false
@@ -1264,7 +1266,7 @@ function selectGroup(id, opts) {
   pendingRiskConfirm.value = false
   pendingRegenerate = false
   historyFallbackNotified = false
-  files.value = []
+  resetFilePanel()
   errorMsg.value = ''
   contextInfo.value = null
   refreshSessions()
@@ -1283,6 +1285,7 @@ function switchMode(next) {
   saveAttachments()
   mode.value = target
   savePrefsPatch({ mode: target })
+  resetFilePanel()
   sessionRiskConfirmed.value = false
   pendingRiskConfirm.value = false
   pendingRegenerate = false
@@ -1366,6 +1369,7 @@ function loadSession(id) {
   if (!s) return
   const prevKey = activeKey.value
   resetEditing()
+  resetFilePanel()
   syncDraftInMemory()
   flushDraft()
   saveAttachments()
@@ -1560,10 +1564,12 @@ function onExtensionUi(rec, sessionId) {
   }
   if (rec.method !== 'select' && rec.method !== 'confirm') return
   const state = sessionId ? runStates.get(sessionId) : null
+  const parsedTitle = parseApprovalTitle(rec.title || rec.message || '')
   const item = {
     id: rec.id,
     method: rec.method,
-    title: rec.title || rec.message || 'Pi 请求执行高风险操作',
+    title: parsedTitle.title || rec.title || rec.message || 'Pi 请求执行高风险操作',
+    tool: parsedTitle.tool,
     options: rec.method === 'confirm' ? ['允许', '拒绝'] : (Array.isArray(rec.options) ? rec.options : ['允许本次', '拒绝']),
     sessionId: sessionId || '',
     cwd: (state && state.cwd) || effectiveGroupCwd(activeGroup.value),
@@ -1590,6 +1596,7 @@ function resolveApproval(choice, target) {
     ok = window.piBridge.respondExtensionUi(item.id, payload, {
       sessionId: item.sessionId,
       cwd: item.cwd || effectiveGroupCwd(activeGroup.value),
+      tool: item.tool || '',
       title: item.title,
       decision: choice,
     })
@@ -1629,7 +1636,7 @@ function dispatchRun(session, g, { prompt, promptPreview, sendFiles, hadHistory 
   const assistant = session.messages[session.messages.length - 1]
   const state = newRunState(session, assistant)
   // 记录本轮实际运行目录：后台会话在别的分组继续运行时 diff 不能按当前激活分组计算
-  state.cwd = g.cwd || ''
+  state.cwd = effectiveGroupCwd(g)
   runStates.set(session.id, state)
   scrollChat(true)
   composerEl.value && composerEl.value.focusInput()
@@ -2217,9 +2224,7 @@ function scrollChatThrottled() {
 const usageLine = computed(() => {
   const u = currentSession.value && currentSession.value.usage
   if (!u || !u.totalTokens) return ''
-  const c = u.cost && Number(u.cost.total)
-  const cost = c ? ` · $${c.toFixed(4)}` : ''
-  return `${u.totalTokens} tokens${cost}`
+  return `${u.totalTokens} tokens`
 })
 
 function toolForSend(g) {
@@ -2272,9 +2277,20 @@ async function onSessionOverride(patch) {
   }
   applySessionOverride(patch)
 }
+// 终端一键安装会执行 npm 全局安装（下载并运行第三方包）：先展示完整命令，确认后再执行
+function requestInstallPi() {
+  sessionConfirm.value = {
+    title: '确认安装 pi CLI？',
+    message: `将在新终端中执行：${PI_INSTALL_CMD}。该命令会从 npm 下载并全局安装第三方包（可能触发其安装脚本），PiDeck 随后会调用该包的 cli.js。`,
+    detail: ['来源：npm registry 上的 @earendil-works/pi-coding-agent', '前置条件：本机已安装 Node.js ≥ 22.19'],
+    confirmText: '确认安装',
+    installPi: true,
+  }
+}
 function confirmSessionOverride() {
   const c = sessionConfirm.value
   sessionConfirm.value = null
+  if (c && c.installPi) { installPi(); return }
   if (c && c.patch) applySessionOverride(c.patch)
 }
 async function applySessionOverride(patch) {
@@ -2322,7 +2338,7 @@ function onSaveGroup(next, silent, opts) {
   if (cwdChanged || permChanged || forceRefreshEnv) {
     if (cwdChanged || forceRefreshEnv) clearCwdDisplayCache()
     loadSkillsAsync()
-    files.value = []
+    resetFilePanel()
   }
   if (next.id === activeId.value) {
     const curCwd = effectiveGroupCwd(next)
@@ -2571,7 +2587,7 @@ function onConfigSaved() {
       :needs-config="needModelConfig"
       @toggle-help="showEnvHelp = !showEnvHelp"
       @recheck="recheckEnv"
-      @install-pi="installPi"
+      @install-pi="requestInstallPi"
       @config="openSettingsTab('diag')"
       @open-link="openExternal"
       @copy-cmd="copyText"
@@ -2666,13 +2682,11 @@ function onConfigSaved() {
             @link="openExternal"
             @preview="previewImage = $event"
             @regenerate="regenerate"
-            @install-pi="installPi"
+            @install-pi="requestInstallPi"
             @open-config="openSettingsTab('diag')"
             @recheck-env="recheckEnv"
             @copy-image="copyGeneratedImage"
             @save-image="saveGeneratedImage"
-            @rollback-file="rollbackFile"
-            @rollback-round="rollbackRound"
             @edit="editUserMessage"
             @cancel-subagent="cancelSubagent"
           />
@@ -2801,18 +2815,23 @@ function onConfigSaved() {
           :context="contextInfo"
           :session="currentSession"
           :change-msg="currentChangeMsg"
+          :files="files"
+          :files-loading="filesLoading"
+          :file-preview="filePreview"
           :subagents="currentSubagents"
           :approvals="pendingApprovals"
           :compacting="compacting"
           :session-running="running"
           :caps="piCapabilities"
           @close="closeDrawer"
-          @switch-tab="drawerTab = $event"
+          @switch-tab="switchDrawerTab"
           @compact="compactSession"
           @resolve-approval="resolveApproval"
-          @rollback-file="rollbackFile"
-          @rollback-round="rollbackRound"
           @cancel-subagent="cancelSubagent"
+          @preview-file="previewWorkspaceFile"
+          @close-preview="closeFilePreview"
+          @reveal-path="revealWorkspacePath"
+          @refresh-files="refreshFiles"
         />
       </div>
     </div>
@@ -2859,7 +2878,7 @@ function onConfigSaved() {
       @refresh-models="refreshModels"
       @open-path="openPath"
       @recheck-env="recheckEnv"
-      @install-pi="installPi"
+      @install-pi="requestInstallPi"
       @clear-all-sessions="clearAllConversations"
       @clear-quick-sessions="clearQuickHistory"
       @clear-workbench-sessions="clearWorkbenchHistory"
@@ -2893,7 +2912,7 @@ function onConfigSaved() {
       :title="sessionConfirm ? sessionConfirm.title : ''"
       :message="sessionConfirm ? sessionConfirm.message : ''"
       :detail="sessionConfirm ? sessionConfirm.detail : []"
-      confirm-text="确认启用"
+      :confirm-text="sessionConfirm && sessionConfirm.confirmText ? sessionConfirm.confirmText : '确认启用'"
       danger
       @confirm="confirmSessionOverride"
       @cancel="sessionConfirm = null"

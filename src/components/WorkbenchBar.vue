@@ -38,6 +38,7 @@ function fmtTokens(n) {
   <div class="wb-bar">
     <button class="wb-btn" @click="emit('openDrawer', 'context')">上下文</button>
     <button class="wb-btn" @click="emit('openDrawer', 'changes')">变更{{ changeCount ? ' ' + changeCount : '' }}</button>
+    <button class="wb-btn" @click="emit('openDrawer', 'files')"><Icon name="folder" :size="10" />文件</button>
     <button class="wb-btn" @click="emit('openDrawer', 'subagents')">子代理{{ subagentCount ? ' ' + subagentCount : '' }}</button>
     <button class="wb-btn" :class="{ alert: approvalCount }" @click="emit('openDrawer', 'approvals')">待审批{{ approvalCount ? ' ' + approvalCount : '' }}</button>
     <span v-if="!caps.ok" class="wb-cap-warn" :title="caps.reason">Pi 版本过低</span>

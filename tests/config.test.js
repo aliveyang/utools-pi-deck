@@ -230,4 +230,32 @@ describe('config', () => {
     expect(cfg.loginCommand('__proto__')).toBe('')
     expect(fs.existsSync(modelsPath)).toBe(false)
   })
+
+  it('自定义端点更换 origin 时不沿用旧 Key，需重新填写；环境变量型 Key 不受限', () => {
+    const cfg = createConfig({ agentDir: dir })
+    const first = cfg.save({ provider: 'relay', baseUrl: 'https://a.test/v1', api: 'openai-completions', apiKey: 'ka-test', modelId: 'm' })
+    expect(first.ok).toBe(true)
+    const r = cfg.save({ provider: 'relay', baseUrl: 'https://b.test/v1', api: 'openai-completions', modelId: 'm' })
+    expect(r.ok).toBe(false)
+    expect(r.error).toContain('重新填写')
+    expect(readJson(modelsPath).providers.relay.baseUrl).toBe('https://a.test/v1')
+    expect(readJson(modelsPath).providers.relay.apiKey).toBe('ka-test')
+    // 同 origin 仅改路径、或重新填写 Key 后可保存
+    expect(cfg.save({ provider: 'relay', baseUrl: 'https://a.test/v2', api: 'openai-completions', modelId: 'm' }).ok).toBe(true)
+    expect(cfg.save({ provider: 'relay', baseUrl: 'https://b.test/v1', api: 'openai-completions', apiKey: 'kb-test', modelId: 'm' }).ok).toBe(true)
+    // 环境变量型 Key 不是明文密钥，换端点不受此限制
+    fs.writeFileSync(modelsPath, JSON.stringify({
+      providers: { relay2: { baseUrl: 'https://a.test/v1', api: 'openai-completions', apiKey: '$RELAY_KEY', models: [{ id: 'm' }] } },
+    }))
+    expect(cfg.save({ provider: 'relay2', baseUrl: 'https://b.test/v1', api: 'openai-completions', modelId: 'm' }).ok).toBe(true)
+    // 旧条目只有 Key 没有 baseUrl：按预设端点判断 origin 是否变更
+    fs.writeFileSync(modelsPath, JSON.stringify({
+      providers: { moonshot: { api: 'openai-completions', apiKey: 'km-test', models: [{ id: 'm' }] } },
+    }))
+    expect(cfg.save({ provider: 'moonshot', baseUrl: 'https://b.test/v1', api: 'openai-completions', modelId: 'm' }).ok).toBe(false)
+    expect(readJson(modelsPath).providers.moonshot.baseUrl).toBeUndefined()
+    expect(readJson(modelsPath).providers.moonshot.apiKey).toBe('km-test')
+    // 仍在预设 origin 下仅改路径：可直接保存
+    expect(cfg.save({ provider: 'moonshot', baseUrl: 'https://api.moonshot.cn/v2', api: 'openai-completions', modelId: 'm' }).ok).toBe(true)
+  })
 })

@@ -14,7 +14,7 @@ const props = defineProps({
   canEdit: { type: Boolean, default: false },
 })
 
-const emit = defineEmits(['copy', 'link', 'preview', 'regenerate', 'copyImage', 'saveImage', 'rollbackFile', 'rollbackRound', 'edit', 'cancelSubagent'])
+const emit = defineEmits(['copy', 'link', 'preview', 'regenerate', 'copyImage', 'saveImage', 'edit', 'cancelSubagent'])
 
 const thinkManualOpen = ref(null)
 const toolsOpen = ref(false)
@@ -204,16 +204,15 @@ const typingText = () => props.runPhase === 'spawning' ? '正在启动引擎…'
               <span>{{ msg.gitChanges.changedCount }} 个文件变更</span>
               <span class="git-stat">+{{ msg.gitChanges.additions }} −{{ msg.gitChanges.deletions }}</span>
             </button>
-            <button class="mini-btn" @click="emit('rollbackRound', msg)">回滚本轮</button>
           </div>
           <div v-if="gitOpen" class="fold-body">
             <div v-for="f in msg.gitChanges.files" :key="f.path" class="git-file">
               <div class="git-file-head">
                 <code class="git-path">{{ f.path }}</code>
                 <span class="git-stat">+{{ f.additions }} −{{ f.deletions }}</span>
-                <button class="mini-btn" @click="emit('rollbackFile', { msg, path: f.path })">回滚</button>
               </div>
               <pre v-if="f.patch" class="tool-detail git-patch">{{ f.patch }}</pre>
+              <div v-else-if="f.tooLarge" class="git-note">文件过大，未展示 diff</div>
               <div v-else-if="f.binary" class="git-note">二进制文件，未展示 diff</div>
             </div>
           </div>

@@ -86,6 +86,23 @@ function resolveSafeOpenTarget(targetPath, allowedRoots) {
   }
 }
 
+function resolveWithinRoot(rootPath, relPath, options) {
+  const opts = options || {}
+  const rel = typeof relPath === 'string' ? relPath.trim() : ''
+  if (/[\r\n\0]/.test(rel) || path.isAbsolute(rel)) return ''
+  let realRoot
+  try { realRoot = fs.realpathSync(rootPath) } catch (_) { return '' }
+  const abs = rel ? path.resolve(realRoot, rel) : realRoot
+  let realTarget
+  try {
+    realTarget = fs.realpathSync(abs)
+  } catch (_) {
+    if (!opts.allowMissing) return ''
+    try { realTarget = path.join(fs.realpathSync(path.dirname(abs)), path.basename(abs)) } catch (_) { return '' }
+  }
+  return isPathWithinRoot(realTarget, realRoot) ? realTarget : ''
+}
+
 function matchAllowedDir(targetDir, allowedDirs) {
   const raw = typeof targetDir === 'string' ? targetDir.trim() : ''
   if (!raw) return ''
@@ -150,6 +167,47 @@ function writeJsonAtomic(file, data, opts) {
   } finally {
     try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp) } catch (_) {}
   }
+}
+
+// 统计若干本地目录 / 文件的占用（跳过符号链接，限制扫描文件数），供「存储用量」展示
+async function measureUsage(entries, options) {
+  const opts = options || {}
+  const maxFiles = opts.maxFiles || 30000
+  let scanned = 0
+  async function sizeOf(target) {
+    let bytes = 0
+    let files = 0
+    async function walk(p) {
+      if (scanned >= maxFiles) return
+      let dirEntries = []
+      try { dirEntries = await fsp.readdir(p, { withFileTypes: true }) } catch (_) { return }
+      for (const ent of dirEntries) {
+        if (scanned >= maxFiles) return
+        const full = path.join(p, ent.name)
+        if (ent.isSymbolicLink()) continue
+        if (ent.isDirectory()) { await walk(full); continue }
+        if (!ent.isFile()) continue
+        try {
+          const st = await fsp.stat(full)
+          bytes += st.size
+          files++
+          scanned++
+        } catch (_) {}
+      }
+    }
+    try {
+      const st = await fsp.stat(target)
+      if (st.isFile()) return { bytes: st.size, files: 1 }
+    } catch (_) {
+      return { bytes: 0, files: 0 }
+    }
+    await walk(target)
+    return { bytes, files }
+  }
+  const items = await Promise.all((Array.isArray(entries) ? entries : [])
+    .map(async ([key, p]) => ({ key, ...(await sizeOf(p)) })))
+  const total = items.reduce((sum, x) => sum + (x.bytes || 0), 0)
+  return { ok: true, total, items, truncated: scanned >= maxFiles }
 }
 
 function createLocalStore(options = {}) {
@@ -552,7 +610,9 @@ module.exports = {
   isAllowedExternalUrl,
   isPathWithinRoot,
   resolveSafeOpenTarget,
+  resolveWithinRoot,
   matchAllowedDir,
   writeJsonAtomic,
   estimateBase64Bytes,
+  measureUsage,
 }

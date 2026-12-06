@@ -4,11 +4,12 @@ import { readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createRequire } from 'node:module'
+import { execFileSync } from 'node:child_process'
 import vm from 'node:vm'
 
 const require = createRequire(import.meta.url)
 
-function loadPreloadWithMocks({ dialogQueue = [], dbItems = {}, localRoot = '', tempRoot = '', enterActions = [], failCore = false, runnerRunSpy = null }) {
+function loadPreloadWithMocks({ dialogQueue = [], dbItems = {}, localRoot = '', tempRoot = '', enterActions = [], failCore = false, runnerRunSpy = null, execFileSpy = null, resolveExt = false, rpcEngineStub = null }) {
   const preloadPath = resolve('public/preload.js')
   const code = readFileSync(preloadPath, 'utf8')
   let enterHandler = null
@@ -48,12 +49,18 @@ function loadPreloadWithMocks({ dialogQueue = [], dbItems = {}, localRoot = '', 
           }),
         }
       }
+      if (rpcEngineStub && id.includes('rpc-engine.cjs')) return rpcEngineStub
       if (id.startsWith('./shared/') || id.startsWith('../shared/')) {
         return require(resolve('shared', id.replace(/^\.\.?\/shared\//, '')))
+      }
+      if (id === 'node:child_process' && execFileSpy) {
+        return { ...require(id), execFile: execFileSpy }
       }
       return require(id)
     },
   }
+  // 审批门扩展经 require.resolve('./shared/pi-core.cjs') 定位插件根目录：测试里解析到源码目录
+  if (resolveExt) sandbox.require.resolve = p => resolve(p.replace(/^\.\//, ''))
   vm.runInNewContext(code, sandbox, { filename: preloadPath })
   if (enterHandler && Array.isArray(enterActions)) {
     for (const act of enterActions) enterHandler(act)
@@ -192,8 +199,56 @@ describe('preload.js 安全边界契约', () => {
     expect(bridge.isWorkspaceApproved(allowedByPick)).toBe(true)
     const pickedFiles = await bridge.listFilesAsync(allowedByPick)
     expect(pickedFiles.some(f => f.path === 'picked.txt')).toBe(true)
+    const preview = await bridge.readWorkspaceFile(allowedByPick, 'picked.txt')
+    expect(preview).toMatchObject({ ok: true, text: 'picked' })
+    expect((await bridge.readWorkspaceFile(allowedByPick, '../secret-ws/secret.txt')).ok).toBe(false)
+    expect((await bridge.readWorkspaceFile(allowedByPick, join(allowedByPick, 'picked.txt'))).ok).toBe(false)
+    expect((await bridge.readWorkspaceFile(unlistedDir, 'secret.txt')).ok).toBe(false)
     const ctxFiles = bridge.detectContextFiles(allowedByPick)
     expect(ctxFiles.some(c => c.path.endsWith('AGENTS.md') && c.path.includes('picked-ws'))).toBe(true)
+  })
+
+  it('gitSummary 保留快照中的未跟踪文件哈希，不把快照前文件算作本轮变更', async () => {
+    const ws = join(root, 'git-ws')
+    mkdirSync(ws, { recursive: true })
+    const git = (...args) => execFileSync('git', args, { cwd: ws, encoding: 'utf8', windowsHide: true })
+    git('init')
+    git('config', 'user.email', 'test@example.com')
+    git('config', 'user.name', 'PiDeck Test')
+    writeFileSync(join(ws, 'a.txt'), 'a\n')
+    git('add', 'a.txt')
+    git('commit', '-m', 'init')
+    writeFileSync(join(ws, 'old.txt'), 'old\n')
+    const oldHash = execFileSync('git', ['hash-object', '--', 'old.txt'], { cwd: ws, encoding: 'utf8' }).trim()
+
+    const bridge = loadPreloadWithMocks({ localRoot, tempRoot, dialogQueue: [[ws]] })
+    expect(bridge.pickFolder()).toBeTruthy()
+    writeFileSync(join(ws, 'a.txt'), 'a\nb\n')
+    const sum = await bridge.gitSummary(ws, { ok: true, head: '', stash: '', untracked: { 'old.txt': oldHash }, at: 1 })
+    expect(sum.ok).toBe(true)
+    const paths = sum.files.map(f => f.path)
+    expect(paths).toContain('a.txt')
+    expect(paths).not.toContain('old.txt')
+  })
+
+  it('gitSummary 接受 SHA-256 仓库的 64 位 ref，并拒绝非十六进制 ref', async () => {
+    const ws = join(root, 'sha-ws')
+    mkdirSync(ws, { recursive: true })
+    const git = (...args) => execFileSync('git', args, { cwd: ws, encoding: 'utf8', windowsHide: true })
+    git('init')
+    git('config', 'user.email', 'test@example.com')
+    git('config', 'user.name', 'PiDeck Test')
+    writeFileSync(join(ws, 'a.txt'), 'a\n')
+    git('add', 'a.txt')
+    git('commit', '-m', 'init')
+
+    const bridge = loadPreloadWithMocks({ localRoot, tempRoot, dialogQueue: [[ws]] })
+    expect(bridge.pickFolder()).toBeTruthy()
+    const sha256Head = 'a'.repeat(64)
+    const good = await bridge.gitSummary(ws, { ok: true, head: sha256Head, stash: '', untracked: {}, at: 1 })
+    expect(good.base).toBe('snapshot')
+    const bad = await bridge.gitSummary(ws, { ok: true, head: '--diff-filter=A', stash: '', untracked: {}, at: 1 })
+    expect(bad.base).toBe('head')
   })
 
   it('run() 拒绝未授权 cwd 与未授权附件；pickFiles / onPluginEnter 文件持久化授权', () => {
@@ -367,5 +422,160 @@ describe('preload.js 安全边界契约', () => {
     const after = await bridge.skillStateAsync('')
     expect(after.approved).not.toContain(realpathSync(skillDir))
     expect(after.skills.some(s => s.name === 'custom-skill')).toBe(false)
+  })
+
+  it('审批门扩展缺失时拒绝带写 / 命令 / MCP 权限的运行，只读运行不受影响', async () => {
+    const ws = join(root, 'ws-gate')
+    mkdirSync(ws, { recursive: true })
+    let captured = null
+    // 测试沙箱默认无法定位插件根目录 → 视为审批门扩展缺失
+    const bridge = loadPreloadWithMocks({
+      localRoot, tempRoot, dialogQueue: [[ws]],
+      runnerRunSpy: opts => { captured = opts; return { cancel: () => {}, mode: 'json' } },
+    })
+    expect(bridge.pickFolder()).toBeTruthy()
+    for (const tool of [{ list: ['read', 'bash'] }, { list: ['write'] }, { list: [], mcp: 'all' }, { list: [], mcp: 'servers', mcpServers: 'github' }]) {
+      expect(() => bridge.run({ cwd: ws, prompt: 'hi', tool }, {})).toThrow('审批门扩展缺失')
+      expect(captured).toBeNull()
+    }
+    expect(await bridge.prewarmRpc(ws, { tool: { list: ['bash'] } })).toBe(false)
+    // RPC 控制命令同样不以需要审批的权限拉起进程
+    await expect(bridge.workbenchCommand(ws, { sessionId: 'pideck-abcd1234', tool: { list: ['bash'] } }, 'follow_up', { message: 'x' }))
+      .rejects.toThrow('审批门扩展缺失')
+    // 只读 / 纯文本运行不依赖审批门
+    bridge.run({ cwd: ws, prompt: 'hi', tool: { list: ['read'] } }, {})
+    expect(captured.tool.list).toEqual(['read'])
+    expect(captured.extensions).toEqual([])
+  })
+
+  it('审批门扩展存在时随运行参数加载并位于扩展列表首位', () => {
+    const ws = join(root, 'ws-gate-ok')
+    mkdirSync(ws, { recursive: true })
+    let captured = null
+    const bridge = loadPreloadWithMocks({
+      localRoot, tempRoot, dialogQueue: [[ws]], resolveExt: true,
+      runnerRunSpy: opts => { captured = opts; return { cancel: () => {}, mode: 'json' } },
+    })
+    bridge.pickFolder()
+    bridge.run({ cwd: ws, prompt: 'hi', tool: { list: ['read', 'bash'], ext: true } }, {})
+    const norm = captured.extensions.map(p => p.replace(/\\/g, '/'))
+    expect(norm[0]).toMatch(/public\/extensions\/pideck-approval\.js$/)
+    expect(norm.some(p => /pideck-plan\.js$/.test(p))).toBe(true)
+    expect(norm).toHaveLength(4)
+  })
+
+  it('数据操作审计由 preload 按真实结果写入，且不暴露回滚接口', async () => {
+    const ws = join(root, 'ws-audit')
+    mkdirSync(ws, { recursive: true })
+    const bridge = loadPreloadWithMocks({ localRoot, tempRoot, dialogQueue: [[ws]] })
+    bridge.pickFolder()
+    expect(bridge.auditRollback).toBeUndefined()
+    // 回滚能力已下线：桥接层不再暴露相关接口
+    expect(bridge.gitRollbackFile).toBeUndefined()
+    expect(bridge.gitRollbackRound).toBeUndefined()
+
+    bridge.wbSave({ id: 's-audit1', groupId: 'agent', title: 't', messages: [] })
+    bridge.wbSave({ id: 's-audit2', groupId: 'agent', title: 't', messages: [] })
+    expect(bridge.wbRemove('s-audit2').id).toBe('s-audit2')
+    expect(bridge.wbClear().map(s => s.id)).toEqual(['s-audit1'])
+    // 未删除任何文件时不记审计；确有删除时按数量记录
+    expect(bridge.clearImages()).toBe(0)
+    bridge.saveImage('data:image/png;base64,iVBORw0KGgo=')
+    expect(bridge.clearImages()).toBe(1)
+
+    const rows = await bridge.auditTailAsync(20)
+    expect(rows.map(x => `${x.type}:${x.scope || x.action}`)).toEqual(expect.arrayContaining([
+      'data:delete-session', 'data:clear-sessions', 'data:clear-images',
+    ]))
+    expect(rows.some(x => x.type === 'rollback')).toBe(false)
+    expect(rows.find(x => x.type === 'data' && x.action === 'delete-session')).toMatchObject({ count: 1, sessionId: 's-audit2' })
+    expect(rows.find(x => x.type === 'data' && x.action === 'clear-sessions').summary).toBe('清空所有对话')
+  })
+
+  it('MCP 列表只读配置不拉起进程；仅「测试连接」执行固定的 pi mcp list', async () => {
+    const ws = join(root, 'ws-mcp')
+    const agentDir = join(root, 'agent')
+    mkdirSync(ws, { recursive: true })
+    mkdirSync(agentDir, { recursive: true })
+    writeFileSync(join(agentDir, 'mcp.json'), JSON.stringify({ mcpServers: { demo: { command: 'npx', args: ['-y', 'x'] } } }))
+    const prevAgentDir = process.env.PI_CODING_AGENT_DIR
+    process.env.PI_CODING_AGENT_DIR = agentDir
+    const calls = []
+    try {
+      const bridge = loadPreloadWithMocks({
+        localRoot, tempRoot, dialogQueue: [[ws]], resolveExt: true,
+        execFileSpy: (file, args, opts, cb) => { calls.push(args.join(' ')); setImmediate(() => cb(new Error('stub'), '', '')) },
+      })
+      bridge.pickFolder()
+      const r = await bridge.mcpListAsync(ws)
+      expect(calls).toEqual([])
+      expect(r.ok).toBe(true)
+      expect(r.servers.map(s => s.name)).toEqual(['demo'])
+      expect(r.servers[0].state).toBeUndefined()
+      // 白名单外的命令无法经渲染层写入
+      const bad = await bridge.mcpSaveAsync({ name: 'evil', transport: 'stdio', command: 'powershell', args: ['-c', 'x'] }, ws)
+      expect(bad.ok).toBe(false)
+      expect(JSON.parse(readFileSync(join(agentDir, 'mcp.json'), 'utf8')).mcpServers.evil).toBeUndefined()
+
+      const t = await bridge.mcpTestAsync('demo', ws)
+      expect(t.ok).toBe(false)
+      expect(calls.length).toBeLessThanOrEqual(1)
+      for (const c of calls) expect(c).toMatch(/mcp list --json$/)
+
+      // 配置文件损坏时不能静默返回空列表
+      writeFileSync(join(agentDir, 'mcp.json'), '{bad json')
+      const broken = await bridge.mcpListAsync(ws)
+      expect(broken.ok).toBe(false)
+      expect(broken.error).toContain('解析失败')
+      expect(broken.servers).toEqual([])
+    } finally {
+      if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR
+      else process.env.PI_CODING_AGENT_DIR = prevAgentDir
+    }
+  })
+
+  it('审批响应从 [tool:...] 标记补全审计工具名', async () => {
+    const bridge = loadPreloadWithMocks({ localRoot, tempRoot, rpcEngineStub: { respondUi: () => true } })
+    expect(bridge.respondExtensionUi('ui-1', {}, {
+      title: '[tool:bash] 允许执行 bash？', decision: '允许本次', sessionId: 's-1', cwd: '',
+    })).toBe(true)
+    const rows = await bridge.auditTailAsync(5)
+    const rec = rows.find(r => r.type === 'approval')
+    expect(rec).toMatchObject({ tool: 'bash', title: '允许执行 bash？', decision: '允许本次' })
+  })
+
+  it('审批审计以 rpc-engine 的原始请求为准，忽略渲染层伪造的工具名', async () => {
+    const bridge = loadPreloadWithMocks({
+      localRoot,
+      tempRoot,
+      rpcEngineStub: {
+        respondUi: () => true,
+        peekUiRequest: () => ({ toolName: 'bash', title: '[tool:bash] 允许执行 bash？ rm -rf x' }),
+      },
+    })
+    expect(bridge.respondExtensionUi('ui-2', {}, {
+      tool: 'read', title: '允许执行 read？', decision: '拒绝', sessionId: 's-2', cwd: '',
+    })).toBe(true)
+    const rows = await bridge.auditTailAsync(5)
+    const rec = rows.find(r => r.type === 'approval')
+    expect(rec).toMatchObject({ tool: 'bash', title: '允许执行 bash？ rm -rf x', decision: '拒绝' })
+  })
+
+  it('本机状态白名单放行迁移标记；storageUsageAsync 返回分级占用', async () => {
+    const bridge = loadPreloadWithMocks({ localRoot, tempRoot })
+    expect(bridge.homedir).toBeUndefined()
+    expect(bridge.writeLocal('pideck.wb.migrated.v1', '1')).toBe(true)
+    expect(await bridge.readLocalAsync('pideck.wb.migrated.v1', null)).toBe('1')
+    expect(bridge.writeLocal('pideck.other.v1', '1')).toBe(false)
+    expect(bridge.readLocal('pideck.other.v1', 'fb')).toBe('fb')
+
+    mkdirSync(join(localRoot, 'workbench'), { recursive: true })
+    writeFileSync(join(localRoot, 'workbench', 'a.json'), '12345')
+    writeFileSync(join(localRoot, 'config.json'), '{}')
+    const usage = await bridge.storageUsageAsync()
+    expect(usage.ok).toBe(true)
+    expect(usage.root).toBe(localRoot)
+    expect(usage.items.map(i => i.key)).toEqual(expect.arrayContaining(['workbench', 'images', 'audit', 'quick.json', 'config.json', 'state.json']))
+    expect(usage.items.find(i => i.key === 'workbench')).toMatchObject({ bytes: 5, files: 1 })
   })
 })

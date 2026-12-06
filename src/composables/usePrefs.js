@@ -1,7 +1,7 @@
 // 用户偏好：默认工作目录、发送键、界面布局
 import { ref } from 'vue'
 import { loadPrefsBundle, savePrefsPatch } from '../storage.js'
-import { sendKeyLabel } from '../constants.js'
+import { sendKeyLabel, displayCwdText } from '../constants.js'
 
 const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform || '')
 
@@ -39,18 +39,7 @@ export function usePrefs({ showToast, onCwdChange, initialPrefs }) {
     const dir = (cwd || defaultCwd.value || '').trim()
     const cacheKey = `${cwd || ''}|${defaultCwd.value || ''}`
     if (cwdDisplayCache.has(cacheKey)) return cwdDisplayCache.get(cacheKey)
-    let resolved
-    if (dir) {
-      resolved = dir
-    } else {
-      const home = (window.piBridge && window.piBridge.homedir) ? (window.piBridge.homedir() || '') : ''
-      if (home) {
-        const sep = home.includes('\\') ? '\\' : '/'
-        resolved = home.replace(/[\\/]+$/, '') + sep + 'MyPiDeck'
-      } else {
-        resolved = '~'
-      }
-    }
+    const resolved = displayCwdText(dir)
     if (cwdDisplayCache.size > 32) cwdDisplayCache.clear()
     cwdDisplayCache.set(cacheKey, resolved)
     return resolved

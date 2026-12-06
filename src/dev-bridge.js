@@ -69,8 +69,6 @@ function syncReq(method, path) {
 function syncGet(path) { return syncReq('GET', path) }
 function syncPost(path) { return syncReq('POST', path) }
 
-let homedir = (syncGet('/homedir') || {}).homedir || ''
-
 function listModelsAsync(opts) {
   const force = !!(opts && opts.force)
   return fetch(BASE + '/models' + (force ? '?force=1' : '')).then(r => r.json())
@@ -84,7 +82,6 @@ window.piBridge = {
   stopSessionRpc: () => false,
   cancelSubagent: () => Promise.reject(new Error('dev 预览不支持取消子代理')),
   hasPiSessionFile: () => false,
-  auditRollback: () => false,
   auditExtensionChange: () => false,
   storageUsageAsync: async () => ({ ok: false, total: 0, items: [] }),
   getQueueState: () => ({ active: 0, max: 2, queue: [] }),
@@ -115,6 +112,8 @@ window.piBridge = {
     try { return await fetch(BASE + '/files?cwd=' + encodeURIComponent(cwd || '') + '&q=' + encodeURIComponent(query || '')).then(r => r.json()) }
     catch (_) { return [] }
   },
+  readWorkspaceFile: () => Promise.resolve({ ok: false, error: '浏览器预览不支持文件预览' }),
+  revealWorkspacePath: () => false,
   detectContextFiles: cwd => syncGet('/context?cwd=' + encodeURIComponent(cwd || '')) || [],
   getDefaults: async cwd => {
     try { return await fetch(BASE + '/defaults?cwd=' + encodeURIComponent(cwd || '')).then(r => r.json()) }
@@ -190,7 +189,6 @@ window.piBridge = {
   },
   resetPiCache: () => { try { syncPost('/reset-cache') } catch (_) {} },
   installPiInTerminal: () => false,
-  homedir: () => homedir,
   // dev 预览不读写真实 pi 配置与审计目录
   auditTail: () => [],
   auditTailAsync: () => Promise.resolve([]),
@@ -277,6 +275,4 @@ window.piBridge = {
   },
   gitRepo: () => false,
   gitSummary: () => ({ ok: false, notGit: true }),
-  gitRollbackFile: () => ({ ok: false, notGit: true }),
-  gitRollbackRound: () => ({ ok: false, notGit: true }),
 }

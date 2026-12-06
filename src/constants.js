@@ -1,5 +1,23 @@
 // 全局共享常量与纯工具函数（避免在各组件与 composable 间重复定义）
 export const PI_INSTALL_CMD = 'npm i -g @earendil-works/pi-coding-agent'
+export const DEFAULT_WORKSPACE_DISPLAY = '~/MyPiDeck'
+
+// 审批门在问题文本前写入 [tool:<name>]，渲染层解析后从展示文案中移除
+const APPROVAL_TOOL_MARKER_RE = /\[tool:([A-Za-z0-9_.:-]{1,80})\]\s*/
+export function parseApprovalTitle(title) {
+  const raw = String(title || '')
+  const m = APPROVAL_TOOL_MARKER_RE.exec(raw)
+  return {
+    tool: m ? m[1] : '',
+    title: raw.replace(APPROVAL_TOOL_MARKER_RE, '').trim(),
+  }
+}
+
+// cwd 为空时展示默认工作区（真实路径仍由 preload 解析，不向渲染层暴露 home）
+export function displayCwdText(value) {
+  const dir = String(value || '').trim()
+  return dir || DEFAULT_WORKSPACE_DISPLAY
+}
 
 export const THINKING_LEVELS = ['', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
 export const THINKING_LABELS = {
@@ -43,8 +61,14 @@ export function riskKeysOf(tool) {
   return keys
 }
 
+// MCP 与扩展会引入新工具集（MCP 工具、Subagent 等）：首次发送同样需要确认
+export function hasExtraToolset(tool) {
+  const t = tool || {}
+  return t.mcp === 'all' || (t.mcp === 'servers' && String(t.mcpServers || '').trim() !== '') || !!t.ext
+}
+
 export function isRiskyTool(tool) {
-  return riskKeysOf(tool).size > 0
+  return riskKeysOf(tool).size > 0 || hasExtraToolset(tool)
 }
 
 export function hasExecRisk(tool) {
@@ -59,6 +83,9 @@ export function activeRiskSummary(tool) {
   if (list.some(n => n === 'edit' || n === 'write')) items.push('修改文件（edit/write）')
   if (list.some(n => n === 'bash' || n === 'powershell')) items.push('执行命令（bash/powershell）')
   if (t.trust) items.push('信任项目级 .pi 配置（--approve）')
+  if (t.mcp === 'all') items.push('启用全部 MCP 工具')
+  else if (t.mcp === 'servers' && String(t.mcpServers || '').trim()) items.push(`启用指定 MCP（${String(t.mcpServers).trim()}）`)
+  if (t.ext) items.push('加载内置扩展（含 Subagent）')
   return items.join('、')
 }
 

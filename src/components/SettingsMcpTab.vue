@@ -1,5 +1,5 @@
 <script setup>
-// 工作台 MCP 管理：列出/新增/删除/测试（通过 pi mcp 子命令）
+// 工作台 MCP 管理：列出/新增/删除/测试（列表只读配置，测试时经 pi mcp 子命令连接）
 import { ref, onMounted, computed } from 'vue'
 import ConfirmModal from './ConfirmModal.vue'
 import { useConfirm } from '../composables/useConfirm.js'
@@ -73,6 +73,8 @@ function serverState(s) {
   return s.state || s.status || (s.error ? 'error' : (s.connected ? 'connected' : ''))
 }
 function serverStateLabel(s) {
+  // 列表只读配置、不含连接状态：未测试过的服务器不显示状态猜测
+  if (!serverState(s)) return s && s.enabled === false ? '已禁用' : '未测试'
   const st = serverState(s)
   if (st === 'connected' || st === 'ready') return '已连接'
   if (st === 'error' || st === 'failed') return '连接失败'
@@ -81,9 +83,9 @@ function serverStateLabel(s) {
 }
 function serverTools(s) {
   const tools = s && (s.tools || s.toolNames)
-  if (Array.isArray(tools)) return tools.length
-  if (typeof tools === 'number') return tools
-  return 0
+  if (Array.isArray(tools)) return `${tools.length} 个工具`
+  if (typeof tools === 'number') return `${tools} 个工具`
+  return '点「测试」获取'
 }
 
 function editServer(s) {
@@ -202,7 +204,7 @@ defineExpose({ isDirty })
   <div class="mcp-pane">
     <div class="mcp-head">
       <span class="mcp-title">MCP 服务器</span>
-      <span class="mcp-sub">通过 pi mcp 管理；新增后按分组启用才会进入模型上下文</span>
+      <span class="mcp-sub">新增后按分组启用才会进入模型上下文；「测试」会实际启动所有已启用服务器的进程</span>
       <span class="spacer"></span>
       <button class="mini-btn" :disabled="loading" @click="load">{{ loading ? '读取中…' : '刷新' }}</button>
       <button class="mini-btn accent-btn" @click="showForm ? (showForm = false) : addNew()">{{ showForm ? '收起' : '+ 新增服务器' }}</button>
@@ -215,7 +217,7 @@ defineExpose({ isDirty })
       <span class="mcp-badge" :class="{ ok: serverState(s) === 'connected' || serverState(s) === 'ready', bad: serverState(s) === 'error' }">
         {{ serverStateLabel(s) }}
       </span>
-      <span class="mcp-tools">{{ serverTools(s) }} 个工具</span>
+      <span class="mcp-tools">{{ serverTools(s) }}</span>
       <span v-if="s.error" class="mcp-errmsg">{{ s.error }}</span>
       <span class="spacer"></span>
       <button class="mini-btn" :disabled="testing === serverName(s)" @click="testServer(s)">{{ testing === serverName(s) ? '测试中…' : '测试' }}</button>

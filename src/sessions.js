@@ -1,12 +1,13 @@
 // 会话持久化：按会话分 key 存储，避免全量读写放大
 // - pideck.session.<id>   单个会话（含 messages）
 // - pideck.sessions.idx   索引数组（仅轻量字段，用于列表）
-import { read, write, remove } from './storage.js'
+import { read, write, remove, readLocal, writeLocal } from './storage.js'
 
 const IDX_KEY = 'pideck.sessions.idx'
 const ITEM_PREFIX = 'pideck.session.'
 const MAX_SESSION_BYTES = 850 * 1024   // 留足余量，避免触发 utools.db 单文档 1 MB 上限
 const TEXT_ENCODER = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null
+// 迁移标记属于本机状态：存本机 state.json（浏览器预览降级 localStorage），不进入同步库
 const WB_MIGRATED_KEY = 'pideck.wb.migrated.v1'
 
 function wbBridge() {
@@ -15,11 +16,25 @@ function wbBridge() {
     : null
 }
 
+// 本地主目录与恢复目录都写失败时，至少让当前进程内的会话继续可用；绝不回退到同步库
+const unsavedWorkbench = new Map()
+function stashUnsavedWorkbench(session) {
+  if (!session || !session.id) return
+  const first = !unsavedWorkbench.has(session.id)
+  unsavedWorkbench.set(session.id, session)
+  if (!first) return
+  try {
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+      window.dispatchEvent(new CustomEvent('pideck:workbench-save-failed', { detail: { id: session.id } }))
+    }
+  } catch (_) {}
+}
+
 // v1.0.3 的工作台会话仍在同步库：一次性搬到本机插件数据目录，成功后才移除同步副本
 function ensureWorkbenchMigrated() {
   const bridge = wbBridge()
   if (!bridge || typeof bridge.wbSave !== 'function') return
-  try { if (localStorage.getItem(WB_MIGRATED_KEY) === '1') return } catch (_) {}
+  try { if (readLocal(WB_MIGRATED_KEY, null) === '1') return } catch (_) {}
   const idx = readIndex()
   const keep = []
   let pending = false
@@ -28,13 +43,15 @@ function ensureWorkbenchMigrated() {
     const legacy = read(itemKey(e.id), null)
     if (!legacy) continue
     const session = { ...legacy, mode: 'workbench' }
-    if (bridge.wbSave(session)) remove(itemKey(e.id))
-    else { keep.push(e); pending = true }
+    if (bridge.wbSave(session)) {
+      unsavedWorkbench.delete(e.id)
+      remove(itemKey(e.id))
+    } else { keep.push(e); pending = true }
   }
   writeIndex(keep)
   // 有未搬迁成功的会话时不要打标记，下次进入继续重试，避免旧会话永久失联
   if (!pending) {
-    try { localStorage.setItem(WB_MIGRATED_KEY, '1') } catch (_) {}
+    try { writeLocal(WB_MIGRATED_KEY, '1') } catch (_) {}
   }
 }
 
@@ -225,8 +242,21 @@ export function listSessions(arg) {
   if (bridge) {
     ensureWorkbenchMigrated()
     const idx = readIndex().map(e => ({ ...e, mode: e.mode === 'quick' ? 'quick' : 'workbench' }))
-    // 迁移失败的工作台会话仍留在同步库，一并列出，避免旧记录直接消失
-    if (!opts.mode || opts.mode === 'workbench') out.push(...bridge.wbList(), ...idx.filter(e => e.mode === 'workbench'))
+    if (!opts.mode || opts.mode === 'workbench') {
+      const seen = new Set()
+      const push = s => {
+        if (!s || !s.id || seen.has(s.id)) return
+        seen.add(s.id)
+        out.push(s)
+      }
+      // 未落盘的会话优先展示，避免被本地索引里的旧版本覆盖
+      for (const s of unsavedWorkbench.values()) {
+        if ((s.mode || 'workbench') === 'workbench') push({ ...s, messages: undefined })
+      }
+      for (const s of bridge.wbList()) push(s)
+      // 迁移失败的工作台会话仍留在同步库，一并列出，避免旧记录直接消失
+      for (const e of idx) { if (e.mode === 'workbench') push(e) }
+    }
     if (!opts.mode || opts.mode === 'quick') out.push(...idx.filter(e => e.mode === 'quick'))
   } else {
     out.push(...readIndex().map(e => ({ ...e, mode: e.mode === 'quick' ? 'quick' : 'workbench' })))
@@ -238,6 +268,9 @@ export function listSessions(arg) {
 }
 
 export function getSession(id) {
+  const key = String(id || '')
+  const pending = unsavedWorkbench.get(key)
+  if (pending) return pending
   const bridge = wbBridge()
   if (bridge) {
     ensureWorkbenchMigrated()
@@ -268,12 +301,12 @@ export function createSession(groupId, config, opts) {
   }
   const bridge = wbBridge()
   if (mode === 'workbench' && bridge) {
-    if (!bridge.wbSave(session)) {
-      // 本地文件写失败时回退同步库，至少保证会话不丢
-      write(itemKey(id), fitSessionBudget(session))
-      upsertIndex(stripMessages(session))
-    } else {
+    if (bridge.wbSave(session)) {
+      unsavedWorkbench.delete(id)
       dropSyncCopy(id)
+    } else {
+      // 本地主目录与 recovery 都不可写：仅保留内存副本，绝不回退同步库
+      stashUnsavedWorkbench(session)
     }
   } else {
     write(itemKey(id), fitSessionBudget(session))
@@ -290,11 +323,11 @@ export function updateSession(id, patch) {
   const next = mode === 'quick' ? fitSessionBudget(stripImageDataUrls(merged)) : merged
   const bridge = wbBridge()
   if (mode === 'workbench' && bridge) {
-    if (!bridge.wbSave(next)) {
-      write(itemKey(id), fitSessionBudget(next))
-      upsertIndex(stripMessages(next))
-    } else {
+    if (bridge.wbSave(next)) {
+      unsavedWorkbench.delete(id)
       dropSyncCopy(id)
+    } else {
+      stashUnsavedWorkbench(next)
     }
   } else {
     write(itemKey(id), next)
@@ -317,6 +350,7 @@ export function deleteSession(id) {
   const mode = cur && cur.mode === 'quick' ? 'quick' : 'workbench'
   const bridge = wbBridge()
   if (mode === 'workbench' && bridge) {
+    unsavedWorkbench.delete(String(id || ''))
     bridge.wbRemove(id)
     dropSyncCopy(id)
   } else {
@@ -349,9 +383,20 @@ export function clearAllSessions() {
   const idx = readIndex()
   for (const e of idx) remove(itemKey(e.id))
   writeIndex([])
+  // 本地写入失败被暂存在内存的会话也要返回，否则它们的 Pi 会话文件不会被一并删除
+  const stashed = [...unsavedWorkbench.values()]
+  unsavedWorkbench.clear()
   const bridge = wbBridge()
   const wbIdx = bridge ? bridge.wbClear() : []
-  return [...wbIdx, ...idx]
+  // 同一会话可能既落过盘（wbIdx）又在后续更新失败时暂存（stashed），按 id 去重避免重复计数
+  const seen = new Set()
+  return [...stashed, ...wbIdx, ...idx].filter(s => {
+    const key = s && (s.id || s.piSessionId)
+    if (!key) return true
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
 }
 
 // 按模式清空（快速历史与工作台转录分别提供清除入口）
@@ -373,6 +418,7 @@ export function clearSessionsByMode(mode) {
   }
   writeIndex(kept)
   if (target === 'workbench' && bridge) {
+    unsavedWorkbench.clear()
     return [...bridge.wbClear(), ...removed]
   }
   return removed

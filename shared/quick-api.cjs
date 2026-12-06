@@ -2,6 +2,8 @@
 // 仅依赖 Node 内置 http/https；API Key 只存在于本模块入参，不写日志、不回传渲染层
 const http = require('node:http')
 const https = require('node:https')
+const dns = require('node:dns')
+const net = require('node:net')
 
 const MAX_JSON_BYTES = 2 * 1024 * 1024
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024
@@ -19,6 +21,125 @@ function authHeaders(provider, extra) {
   const headers = { 'content-type': 'application/json', ...(extra || {}) }
   if (provider && provider.apiKey) headers.authorization = 'Bearer ' + provider.apiKey
   return headers
+}
+
+// 渲染层传入消息的规范化（由 preload 调用）：角色白名单、条数与体积上限，图片仅接受 data:image/
+const MAX_QUICK_MESSAGES = 100
+const MAX_QUICK_TEXT_CHARS = 200000
+const MAX_QUICK_IMAGE_DATAURL = 30 * 1024 * 1024
+function sanitizeMessages(messages) {
+  if (!Array.isArray(messages)) return null
+  const out = []
+  for (const m of messages.slice(0, MAX_QUICK_MESSAGES)) {
+    if (!m || typeof m !== 'object') continue
+    const role = m.role === 'system' || m.role === 'assistant' ? m.role : 'user'
+    if (typeof m.content === 'string') {
+      if (m.content.length > MAX_QUICK_TEXT_CHARS) return null
+      out.push({ role, content: m.content })
+    } else if (Array.isArray(m.content)) {
+      const parts = []
+      for (const p of m.content.slice(0, 10)) {
+        if (!p || typeof p !== 'object') continue
+        if (p.type === 'text' && typeof p.text === 'string') {
+          parts.push({ type: 'text', text: p.text.slice(0, 100000) })
+        } else if (p.type === 'image_url' && p.image_url && typeof p.image_url.url === 'string' && /^data:image\//i.test(p.image_url.url)) {
+          if (p.image_url.url.length <= MAX_QUICK_IMAGE_DATAURL) parts.push({ type: 'image_url', image_url: { url: p.image_url.url } })
+        }
+      }
+      if (parts.length) out.push({ role, content: parts })
+    }
+  }
+  return out
+}
+
+// 私有 / 回环 / 链路本地 / 运营商级 NAT / 云元数据地址
+function isPrivateHost(hostname) {
+  // 去掉 IPv6 方括号与末尾的 "."（"localhost." 等价于 "localhost"）
+  const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '')
+  if (!h || h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local')) return true
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h)
+  if (v4) {
+    const a = +v4[1], b = +v4[2]
+    return a === 0 || a === 10 || a === 127 || (a === 100 && b >= 64 && b <= 127)
+      || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)
+  }
+  if (h.includes(':')) {
+    if (h === '::' || h === '::1') return true
+    const toV4 = (hi, lo) => `${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`
+    // IPv4 映射地址（::ffff:a.b.c.d / ::ffff:7f00:1）：还原成 IPv4 判定
+    const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(h)
+    if (mapped) return isPrivateHost(mapped[1])
+    const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(h)
+    if (mappedHex) return isPrivateHost(toV4(parseInt(mappedHex[1], 16), parseInt(mappedHex[2], 16)))
+    // IPv4 兼容地址（::127.0.0.1 / ::7f00:1）
+    const compat = /^::(\d{1,3}(?:\.\d{1,3}){3})$/.exec(h)
+    if (compat) return isPrivateHost(compat[1])
+    const compatHex = /^::([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(h)
+    if (compatHex) return isPrivateHost(toV4(parseInt(compatHex[1], 16), parseInt(compatHex[2], 16)))
+    // IPv4 转换地址（::ffff:0:a.b.c.d / ::ffff:0:7f00:1）
+    const translated = /^::ffff:0:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(h)
+    if (translated) return isPrivateHost(translated[1])
+    const translatedHex = /^::ffff:0:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(h)
+    if (translatedHex) return isPrivateHost(toV4(parseInt(translatedHex[1], 16), parseInt(translatedHex[2], 16)))
+    // NAT64（64:ff9b::/96、64:ff9b:1::/48）与 6to4（2002::/16）内嵌 IPv4，无法可靠确认公网归属
+    if (/^64:ff9b:/.test(h) || /^2002:/.test(h)) return true
+    // fc00::/7 唯一本地、fe80::/10 链路本地、fec0::/10 站点本地
+    return /^f[cd]/.test(h) || /^fe[89ab]/.test(h) || /^fe[c-f]/.test(h)
+  }
+  return false
+}
+
+// 生成图片的远程下载只放行：与供应商同源（协议 / 域名 / 端口均相同，本地 / 自建服务），或 https 公网主机
+function isAllowedImageUrl(rawUrl, provider) {
+  let u
+  try { u = new URL(String(rawUrl || '')) } catch (_) { return false }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return false
+  try {
+    if (new URL(String((provider && provider.baseUrl) || '')).origin === u.origin) return true
+  } catch (_) {}
+  return u.protocol === 'https:' && !isPrivateHost(u.hostname)
+}
+
+// 把已校验的地址固定给本次请求，避免“校验后 DNS 再解析到内网”的重绑定窗口
+function makePinnedLookup(addresses) {
+  const list = addresses.map(a => ({ address: a.address, family: a.family }))
+  return (hostname, options, cb) => {
+    if (typeof options === 'function') { cb = options; options = {} }
+    const family = options && Number(options.family)
+    const candidates = family ? list.filter(a => a.family === family) : list
+    if (!candidates.length) {
+      const err = new Error('没有可用的图片下载地址')
+      err.code = 'ENOTFOUND'
+      return cb(err)
+    }
+    if (options && options.all) return cb(null, candidates)
+    const pick = candidates[0]
+    cb(null, pick.address, pick.family)
+  }
+}
+
+// 公网域名的实际解析结果也必须是非内网地址；供应商同源地址不受 DNS 限制（本地 / 自建服务）
+async function resolveAllowedImageUrl(rawUrl, provider) {
+  let u
+  try { u = new URL(String(rawUrl || '')) } catch (_) { return { ok: false, error: '供应商返回的图片地址不合法' } }
+  if (!isAllowedImageUrl(rawUrl, provider)) {
+    return { ok: false, error: '供应商返回的图片地址不被允许（仅支持 https 公网地址，或与供应商同源的地址）' }
+  }
+  let sameOrigin = false
+  try { sameOrigin = new URL(String((provider && provider.baseUrl) || '')).origin === u.origin } catch (_) {}
+  if (sameOrigin) return { ok: true, lookup: null }
+  const host = String(u.hostname || '').replace(/^\[|\]$/g, '')
+  if (!host || net.isIP(host)) return { ok: true, lookup: null } // 字面 IP 已由 isAllowedImageUrl 校验
+  let addrs
+  try { addrs = await dns.promises.lookup(host, { all: true, verbatim: true }) } catch (_) {
+    return { ok: false, error: '图片域名解析失败，已拒绝下载' }
+  }
+  if (!addrs.length || addrs.some(a => isPrivateHost(a.address))) {
+    return { ok: false, error: '图片域名解析到内网地址，已拒绝下载' }
+  }
+  // 优先 IPv4，减少仅支持 IPv6 网络环境的失败
+  const ordered = [...addrs.filter(a => a.family === 4), ...addrs.filter(a => a.family !== 4)]
+  return { ok: true, lookup: makePinnedLookup(ordered) }
 }
 
 function sanitizeError(text, key) {
@@ -135,6 +256,7 @@ function requestOnce(provider, options, cb) {
   const req = mod.request(url, {
     method: options.method || 'GET',
     headers: options.headers || {},
+    ...(options.lookup ? { lookup: options.lookup } : {}),
   }, cb)
   req.on('error', err => { if (!options.onError) return; options.onError(err) })
   if (options.body != null) req.write(options.body)
@@ -396,7 +518,7 @@ function createQuickApi() {
     return { ok: false, error: chatRes.error || listed.error || '连接测试失败' }
   }
 
-  function fetchBinary(url, key) {
+  function fetchBinary(url, key, lookup) {
     return new Promise(resolve => {
       let settled = false
       const done = r => { if (!settled) { settled = true; resolve(r) } }
@@ -406,6 +528,7 @@ function createQuickApi() {
           url,
           method: 'GET',
           headers: {},
+          lookup,
           onError: err => done({ ok: false, error: mapNetworkError(err, key) }),
         }, res => {
           if (res.statusCode < 200 || res.statusCode >= 300) {
@@ -482,7 +605,9 @@ function createQuickApi() {
                 continue
               }
               if (item && typeof item.url === 'string' && /^https?:\/\//i.test(item.url)) {
-                const bin = await fetchBinary(item.url, key)
+                const target = await resolveAllowedImageUrl(item.url, provider)
+                if (!target.ok) { done({ ok: false, error: target.error }); return }
+                const bin = await fetchBinary(item.url, key, target.lookup)
                 if (!bin.ok) { done({ ok: false, error: bin.error }); return }
                 const mime = (bin.contentType || 'image/png').split(';')[0] || 'image/png'
                 images.push({ dataUrl: `data:${mime};base64,${bin.buffer.toString('base64')}`, revisedPrompt })
@@ -507,7 +632,7 @@ function createQuickApi() {
     })
   }
 
-  return { chat, complete, listModels, test, generateImage }
+  return { chat, complete, listModels, test, generateImage, sanitizeMessages }
 }
 
 const defaultApi = createQuickApi()
@@ -520,4 +645,8 @@ module.exports = {
   createSseParser,
   mapHttpError,
   sanitizeError,
+  sanitizeMessages,
+  isPrivateHost,
+  isAllowedImageUrl,
+  resolveAllowedImageUrl,
 }

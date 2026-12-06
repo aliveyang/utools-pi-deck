@@ -906,7 +906,7 @@ const PRESET_LISTS = {
 }
 
 const SESSION_ID_RE = /^pideck-[a-z0-9]{4,40}$/i
-// 工作台会话额外接受 pi 自建的 UUID（fork/clone 产生），但删除仍只允许 pideck- 前缀
+// 工作台会话额外接受 pi 自建的 UUID（fork/clone 产生）；定位与删除都按该正则匹配会话文件后缀
 const PI_SESSION_ID_RE = /^(?:pideck-[a-z0-9]{4,40}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i
 const MCP_SERVER_RE = /^[a-z0-9_][a-z0-9_-]{0,63}$/i
 

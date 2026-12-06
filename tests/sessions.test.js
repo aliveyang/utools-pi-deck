@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach } from 'vitest'
 import { write, remove } from '../src/storage.js'
 import {
   listSessions, getSession, createSession, updateSession, deleteSession,
-  collectSessionImagePaths, titleFromText, exportMarkdown, fitSessionBudget, clearSessionsByMode,
+  collectSessionImagePaths, titleFromText, exportMarkdown, fitSessionBudget, clearSessionsByMode, clearAllSessions,
 } from '../src/sessions.js'
 
 const IDX_KEY = 'pideck.sessions.idx'
@@ -273,6 +273,87 @@ describe('v1.0.3 工作台会话迁移', () => {
       expect(listSessions({ mode: 'quick' }).map(s => s.id)).toEqual([quick.id])
       expect(wb.has(quick.id)).toBe(false)
       expect(listSessions({ mode: 'workbench' }).map(s => s.id)).toEqual(['s-legacy1'])
+    } finally {
+      globalThis.window.piBridge = orig
+    }
+  })
+
+  it('工作台本地保存失败时不回退同步库，内存副本仍可读写', () => {
+    localStorage.clear()
+    const wb = new Map()
+    let fail = true
+    const orig = globalThis.window.piBridge
+    globalThis.window.piBridge = {
+      wbList: () => [...wb.values()].map(s => ({ ...s, messages: undefined })),
+      wbGet: id => wb.get(id) || null,
+      wbSave: s => { if (fail) return false; wb.set(s.id, s); return true },
+      wbRemove: id => { const s = wb.get(id) || null; wb.delete(id); return s },
+      wbClear: () => { const all = [...wb.values()]; wb.clear(); return all },
+    }
+    try {
+      const s = createSession('agent', {}, { mode: 'workbench' })
+      expect(getSession(s.id)).toBeTruthy()
+      expect(listSessions({ mode: 'workbench' }).some(e => e.id === s.id)).toBe(true)
+      // 失败时不能写入同步库
+      expect(localStorage.getItem(ITEM_PREFIX + s.id)).toBe(null)
+      expect(JSON.parse(localStorage.getItem(IDX_KEY) || '[]')).toEqual([])
+
+      updateSession(s.id, { title: '内存标题' })
+      expect(getSession(s.id).title).toBe('内存标题')
+      expect(localStorage.getItem(ITEM_PREFIX + s.id)).toBe(null)
+
+      // 本地恢复后可落盘，并移除内存副本
+      fail = false
+      updateSession(s.id, { title: '落盘标题' })
+      expect(wb.get(s.id).title).toBe('落盘标题')
+      expect(getSession(s.id).title).toBe('落盘标题')
+
+      deleteSession(s.id)
+      expect(getSession(s.id)).toBeNull()
+      expect(wb.has(s.id)).toBe(false)
+      expect(localStorage.getItem(ITEM_PREFIX + s.id)).toBe(null)
+    } finally {
+      globalThis.window.piBridge = orig
+      localStorage.clear()
+    }
+  })
+
+  it('迁移标记经 readLocal / writeLocal 存本机状态，而不是直接写 localStorage', () => {
+    localStorage.clear()
+    const legacy = { id: 's-legacy2', groupId: 'agent', title: '旧会话2', messages: [{ role: 'user', text: 'hi' }], createdAt: 1, updatedAt: 2 }
+    write(ITEM_PREFIX + 's-legacy2', legacy)
+    write(IDX_KEY, [{ id: 's-legacy2', groupId: 'agent', title: '旧会话2', updatedAt: 2 }])
+    const local = new Map()
+    const saved = []
+    const orig = globalThis.window.piBridge
+    globalThis.window.piBridge = {
+      wbList: () => saved.map(s => ({ ...s, messages: undefined })),
+      wbSave: s => { saved.push(s); return true },
+      readLocal: (k, fb) => (local.has(k) ? local.get(k) : fb),
+      writeLocal: (k, v) => { local.set(k, v); return true },
+    }
+    try {
+      expect(listSessions({ mode: 'workbench' }).map(s => s.id)).toEqual(['s-legacy2'])
+      expect(local.get('pideck.wb.migrated.v1')).toBe('1')
+      expect(localStorage.getItem('pideck.wb.migrated.v1')).toBe(null)
+    } finally {
+      globalThis.window.piBridge = orig
+    }
+  })
+
+  it('清空全部对话会返回写入失败而暂存在内存的会话，便于删除其 Pi 会话文件', () => {
+    localStorage.clear()
+    const orig = globalThis.window.piBridge
+    const bridge = { wbList: () => [], wbSave: () => false, wbClear: () => [] }
+    globalThis.window.piBridge = bridge
+    try {
+      const s = createSession('agent')
+      expect(s.piSessionId).toBeTruthy()
+      // 同一会话既落过盘（wbClear 返回）又在后续更新失败时暂存：只能返回一次
+      bridge.wbClear = () => [s]
+      const list = clearAllSessions()
+      expect(list.filter(x => x && x.id === s.id)).toHaveLength(1)
+      expect(list.some(x => x && x.piSessionId === s.piSessionId)).toBe(true)
     } finally {
       globalThis.window.piBridge = orig
     }

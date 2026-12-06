@@ -55,6 +55,44 @@ describe('runner 审计与工具判定', () => {
     expect(entries[1]).toMatchObject({ type: 'run', engine: 'json', usage: { totalTokens: 42 }, aborted: false })
   })
 
+  it('工具审计不落结果正文，只记长度与是否出错', () => {
+    const entries = []
+    const runner = createRunner({ auditRecord: e => { entries.push(e); return true } })
+    const wrapped = runner.wrapHandlers({ tool: { list: ['bash'] } }, {}, { engine: 'rpc' })
+    wrapped.onTool('start', 'bash', { command: 'ls' }, 't1')
+    wrapped.onTool('end', 'bash', 'SECRET OUTPUT', 't1', { isError: true, durationMs: 3 })
+    expect(entries).toHaveLength(1)
+    expect(entries[0].tool.result).toBeUndefined()
+    expect(entries[0].tool).toMatchObject({ name: 'bash', resultChars: 'SECRET OUTPUT'.length, isError: true })
+    expect(JSON.stringify(entries)).not.toContain('SECRET OUTPUT')
+  })
+
+  it('大结果只做有上限的体积估算，不做全量序列化', () => {
+    const entries = []
+    const runner = createRunner({ auditRecord: e => { entries.push(e); return true } })
+    const big = { items: Array.from({ length: 50000 }, (_, i) => 'x'.repeat(120) + i) }
+    const wrapped = runner.wrapHandlers({ tool: { list: ['bash'] } }, {}, { engine: 'json' })
+    wrapped.onTool('start', 'bash', { command: 'ls' }, 'big1')
+    wrapped.onTool('end', 'bash', big, 'big1')
+    const chars = entries[0].tool.resultChars
+    expect(chars).toBeGreaterThan(0)
+    // 全量 JSON.stringify 约为 6 MB；估算应在 1 MB 预算附近收口
+    expect(chars).toBeLessThan(1536 * 1024)
+  })
+
+  it('onTool 把 isError / durationMs 一并透传给渲染层', () => {
+    const seen = []
+    const runner = createRunner({ auditRecord: () => true })
+    const wrapped = runner.wrapHandlers(
+      { tool: { list: ['bash'] } },
+      { onTool: (phase, name, payload, id, meta) => seen.push({ phase, name, meta }) },
+      { engine: 'json' },
+    )
+    wrapped.onTool('start', 'bash', { command: 'ls' }, 't1')
+    wrapped.onTool('end', 'bash', 'out', 't1', { isError: true, durationMs: 7 })
+    expect(seen[1]).toEqual({ phase: 'end', name: 'bash', meta: { isError: true, durationMs: 7 } })
+  })
+
   it('独立调用 runner.cancel() 取消 JSON 子进程时触发 onDone({ aborted: true }) 而非 onError', () => {
     const tmp = mkdtempSync(join(tmpdir(), 'pideck-runner-'))
     const fakeCli = join(tmp, 'cli.js')

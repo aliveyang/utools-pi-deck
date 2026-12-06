@@ -117,4 +117,52 @@ describe('quick-config', () => {
     }
     throw new Error('未触发供应商上限')
   })
+
+  it('更换 Base URL 的协议 / 域名 / 端口时不沿用旧 Key，需重新填写', () => {
+    cfg.saveProvider({ id: 'custom-1', baseUrl: 'https://a.test/v1', apiKey: 'k-a' })
+    const r = cfg.saveProvider({ id: 'custom-1', baseUrl: 'https://b.test/v1' })
+    expect(r.ok).toBe(false)
+    expect(r.error).toContain('重新填写')
+    expect(cfg.getSecret('custom-1').baseUrl).toBe('https://a.test/v1') // 拒绝时不落盘
+    expect(cfg.getSecret('custom-1').apiKey).toBe('k-a')
+    // 同 origin 仅改路径：允许
+    expect(cfg.saveProvider({ id: 'custom-1', baseUrl: 'https://a.test/v2' }).ok).toBe(true)
+    // 换端口、换协议同样算换 origin
+    expect(cfg.saveProvider({ id: 'custom-1', baseUrl: 'https://a.test:8443/v1' }).ok).toBe(false)
+    expect(cfg.saveProvider({ id: 'custom-1', baseUrl: 'http://a.test/v2' }).ok).toBe(false)
+    // 重新填写 Key 或显式清除 Key 后可更换端点
+    expect(cfg.saveProvider({ id: 'custom-1', baseUrl: 'https://b.test/v1', apiKey: 'k-b' }).ok).toBe(true)
+    expect(cfg.getSecret('custom-1').apiKey).toBe('k-b')
+    expect(cfg.saveProvider({ id: 'custom-1', baseUrl: 'https://c.test/v1', clearKey: true }).ok).toBe(true)
+    expect(cfg.getSecret('custom-1').apiKey).toBe('')
+    // 照提示重新填写同一个 Key 属于显式确认，应允许保存并更新端点
+    cfg.saveProvider({ id: 'custom-3', baseUrl: 'https://x.test/v1', apiKey: 'k-same' })
+    const same = cfg.saveProvider({ id: 'custom-3', baseUrl: 'https://y.test/v1', apiKey: 'k-same' })
+    expect(same.ok).toBe(true)
+    expect(cfg.getSecret('custom-3')).toMatchObject({ baseUrl: 'https://y.test/v1', apiKey: 'k-same' })
+    // 只传空白仍视为未填写，不能借此更换端点
+    expect(cfg.saveProvider({ id: 'custom-3', baseUrl: 'https://z.test/v1', apiKey: '   ' }).ok).toBe(false)
+  })
+
+  it('未填写 Key 的供应商（如 Ollama）可直接更换端点', () => {
+    cfg.saveProvider({ id: 'ollama', apiKey: '' })
+    expect(cfg.getSecret('ollama').apiKey).toBe('')
+    expect(cfg.saveProvider({ id: 'ollama', baseUrl: 'http://192.168.1.8:11434/v1' }).ok).toBe(true)
+    expect(cfg.getSecret('ollama').baseUrl).toBe('http://192.168.1.8:11434/v1')
+  })
+
+  it('快速模式不支持环境变量型 Key：保存被拒，旧配置里的 $VAR 视为未配置', () => {
+    expect(cfg.saveProvider({ id: 'openai', apiKey: '$OPENAI_API_KEY' }).ok).toBe(false)
+    expect(cfg.saveProvider({ id: 'openai', apiKey: '${OPENAI_API_KEY}' }).ok).toBe(false)
+    expect(cfg.getState().providers.find(p => p.id === 'openai').hasKey).toBe(false)
+    // 旧版本写入文件的环境变量型值不会被当作字面量发送
+    cfg.saveProvider({ id: 'deepseek', apiKey: 'sk-real' })
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8'))
+    raw.providers.openai.apiKey = '$OPENAI_API_KEY'
+    fs.writeFileSync(file, JSON.stringify(raw))
+    const st = cfg.getState().providers.find(p => p.id === 'openai')
+    expect(st.hasKey).toBe(false)
+    expect(st.keyKind).toBe('none')
+    expect(cfg.getSecret('openai').apiKey).toBe('')
+  })
 })

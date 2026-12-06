@@ -27,10 +27,11 @@ PiDeck/
 │  ├─ runner.cjs           # 并发 2 路调度/排队、审计包装、异步模型列表与终端登录脚本
 │  ├─ quick-config.cjs     # 快速模式供应商配置（本机 quick.json，Key 只进不出）
 │  ├─ quick-api.cjs        # OpenAI 兼容流式对话/模型列表/生图（Node 内置 http）
-│  ├─ workbench-store.cjs  # 工作台会话全文与索引（本机插件数据目录，不同步）
-│  ├─ git-tools.cjs        # Git 快照、本轮 diff、单文件/单轮回滚（非 Git 只读）
+│  ├─ workbench-store.cjs  # 工作台会话全文与索引（本机插件数据目录，不同步；写入失败时使用 recovery/）
+│  ├─ git-tools.cjs        # Git 快照与本轮 diff（只读，不提供回滚；非 Git 目录返回 notGit）
 │  ├─ audit.cjs            # 本地脱敏操作审计（getPluginLocalDataPath()/audit 按天 JSONL）
 │  ├─ config.cjs           # ~/.pi/agent/{settings,models}.json 读写（密钥不回传渲染层）
+│  ├─ mcp-store.cjs        # MCP 配置读写（~/.pi/agent/mcp.json 与 <cwd>/.pi/mcp.json，stdio 启动器白名单）
 │  └─ local-store.cjs      # 本地临时缓存、本机配置/状态、临时图片落盘/清理、安全校验
 ├─ src/                    # Vue 3 + Vite 前端界面层
 │  ├─ App.vue              # 主面板协调层（双模式路由、按会话运行态、审批与 diff）
@@ -115,21 +116,22 @@ PiDeck/
 3. **运行时路径、目录白名单与审计边界**：
    - `setConfig` 仅允许修改 `engine` 等安全偏好，严禁接受渲染层传入的 `nodePath` / `piCliPath` 字符串；Node 与 pi CLI 覆盖路径只能通过原生对话框 `pickExecutable` 选取，并在 `preload.js` 内完成常规文件校验、Node `--version`（`^v\d+` 且 `≥ 22.19`）校验及 `@earendil-works/pi-coding-agent` 包目录校验，失败保留旧值。
    - `listFilesAsync`、`detectContextFiles`、`listSkillsAsync`、`run()`、`prewarmRpc()`、`getDefaults()` 在 `preload.js` 内限制只允许访问默认工作区（`~/MyPiDeck`）或经 `pickFolder` 登记并持久化到本机 `config.json` 的目录，**严禁信任可由渲染层写入的 `utools.dbStorage`**；`run()` 的 `opts.files` 仅放行 `images/` 临时图、已授权工作区内文件及经 `pickFiles()`/`onPluginEnter` 登记的文件。
-   - `auditRecord` 仅在 `preload.js` 内部向 `runner.cjs` 注入，不向 `window.piBridge` 暴露；`writeLocal` 仅限 `pideck.drafts.v1`。
+   - `auditRecord` 仅在 `preload.js` 内部向 `runner.cjs` 注入，不向 `window.piBridge` 暴露；工作台会话删除（本地转录与 pi 会话文件）、清空图片缓存等数据操作的审计同样由 `preload.js` 按真实执行结果写入，渲染层只传会话标识，不得提供渲染层自报审计的接口；快速模式会话存于同步库，由渲染层按用户操作删除，不纳入本机审计；审计中的工具记录只存入参摘要（路径 / 命令 / 检索词，MCP 等未知工具仅保留白名单定位字段）与结果长度，不存文件内容。`writeLocal` 仅限 `pideck.drafts.v1` 与 `pideck.wb.migrated.v1`。
 4. **凭证与参数安全**：
    - `shared/config.cjs` 仅向渲染层回传 `hasKey` / `keyKind`，绝不回传 `apiKey` 原文，并禁止在界面配置中保存 `!` 开头的命令型凭证。
    - `shared/pi-core.cjs` 拼装 CLI 参数时，选项值禁止以 `-` 开头，`sessionId` / `mcpServers` / `skillPaths` 做严格白名单校验，所有用户输入置于 `--` 之后。
 5. **高风险工具最小默认权限与确认**：
    - 默认分组均为「纯文本」或「只读」，`tool.trust` 默认为 `false`（默认传 `--no-approve`，不自动批准项目级 `.pi` 配置）。
-   - 分组设置页新增开启 `edit`/`write`/`bash`/`powershell` 或 `trust` 时需两步确认，并在 UI 标红提示；会话首次触发含高风险权限的发送前，须在输入区上方弹出确认条让用户确认生效权限与工作区目录。
-   - 工作台运行时必须通过 `--extension extensions/pideck-approval.js` 加载审批门；每个高风险工具调用只提供「允许本次 / 允许本会话 / 拒绝」，**不提供全局“总是允许”记忆**。审批是 UX 护栏，不是 OS 级沙箱。
+   - 分组设置页新增开启 `edit`/`write`/`bash`/`powershell` 或 `trust` 时需两步确认，并在 UI 标红提示；会话首次触发含高风险权限（含 MCP 与「扩展」开关）的发送前，须在输入区上方弹出确认条让用户确认生效权限与工作区目录。
+   - 工作台运行时必须通过 `--extension extensions/pideck-approval.js` 加载审批门；每个高风险工具调用只提供「允许本次 / 允许本会话 / 拒绝」，**不提供全局“总是允许”记忆**。审批是 UX 护栏，不是 OS 级沙箱。审批门覆盖 `edit` / `write` / `bash` / `powershell` 与 MCP 工具（`codemode` / `mcp__*`）；`run()` / `prewarmRpc()` / `workbenchCommand()` 在需要审批的权限已开启而审批门扩展缺失时必须拒绝（fail-closed）。
    - 自定义技能目录只能通过原生 `pickSkillDir()` 登记并写入本机 `config.json` 的 `approvedSkillDirs`，渲染层不得直接追加路径；移除只删登记项，不删磁盘文件。
 6. **快速模式与工作台新增通道边界**：
-   - `quick*` 只接受 `providerId` / 模型 / 消息；API Key 解析与 HTTP 请求全部在 Node 侧完成，消息结构与体积在 `preload.js` 校验，`providerId` 只能命中本机 `quick.json`。
+   - `quick*` 只接受 `providerId` / 模型 / 消息；API Key 解析与 HTTP 请求全部在 Node 侧完成，消息结构与体积经 `shared/quick-api.cjs` 的 `sanitizeMessages()` 校验，`providerId` 只能命中本机 `quick.json`。快速模式不支持环境变量型（`$VAR`）/ 命令型（`!cmd`）凭证；更换 Base URL 的协议 / 域名 / 端口时必须重新填写 Key；生图结果的远程地址仅允许 https 公网主机或与供应商同源（协议 / 域名 / 端口均相同）。
    - `workbenchCommand` 仅允许白名单命令（`get_session_stats` / `compact` / `get_fork_messages` / `fork` / `clone` / `steer` / `follow_up` / `abort` / `set_session_name` / `get_state`），`sessionId` 必须匹配 `PI_SESSION_ID_RE`；禁止渲染层注入任意进程 flags。
-   - `wb*` 的会话 id 必须匹配 `s-[a-z0-9]{4,60}`，单会话写入上限 16 MB；`git*` 的 snapshot ref 只接受 7–40 位十六进制，路径必须经 `resolveWithin()` 落在已授权工作区内，回滚失败的文件移入本机 `trash/` 而非硬删除。
-   - MCP 配置由 `shared/mcp-store.cjs` 直接读写 `~/.pi/agent/mcp.json` / `<cwd>/.pi/mcp.json`（名称、URL、命令与参数均校验，返回值隐去 env/headers）；`mcpListAsync` 只额外调用固定只读的 `pi mcp list --json` 补充连接状态，不接受渲染层参数。
+   - `wb*` 的会话 id 必须匹配 `s-[a-z0-9]{4,60}`，单会话写入上限 16 MB；`git*` 的 snapshot ref 只接受 7–64 位十六进制（兼容 SHA-1 / SHA-256 仓库），只提供快照与本轮 diff、不提供回滚；diff 涉及的路径必须经 `resolveWithin()` 落在已授权工作区内。
+   - MCP 配置由 `shared/mcp-store.cjs` 直接读写 `~/.pi/agent/mcp.json` / `<cwd>/.pi/mcp.json`（名称、URL、命令与参数均校验，返回值隐去 env/headers）；`mcpListAsync` 只读取配置、不拉起进程，仅用户主动点击「测试连接」时 `mcpTestAsync` 执行固定的 `pi mcp list --json`（会实际启动已启用的服务器进程），不接受渲染层参数；stdio 的 `command` 仅允许已知启动器（npx / pnpm dlx / uvx / uv tool run / python / node / bun / bunx / deno / docker）且不得内联执行代码（`node -e` / `python -c` / `deno eval`）；该限制用于防止误配置，不是安全边界（启动器本身可运行任意包与镜像）。
    - 内置扩展（`extensions/*.js`）保持明文可读；Plan/Todo/Subagent 仅在分组显式开启「扩展」时加载。
+   - 工作区文件预览仅通过 `readWorkspaceFile(cwd, rel)` 读取已授权工作区内 ≤512 KB 的文本文件（含 NUL 视为二进制并拒绝），不接受绝对路径；`revealWorkspacePath(cwd, rel)` 同样经 `resolveWithinRoot()` 的 realpath 校验，目录调用 `shellOpenPath`、文件仅调用 `shellShowItemInFolder`。本轮变更只统计快照之后的变化，快照前已存在的脏文件与未跟踪文件不得计入。
 
 ---
 
@@ -140,7 +142,7 @@ PiDeck/
 | 数据类别 | 存储机制 / API | 生命周期 | 账号云同步 | PiDeck 示例 |
 | --- | --- | --- | --- | --- |
 | **用户数据** | `utools.db` / `utools.dbStorage` | 长期 | **是** | 工作台分组配置（`pideck.groups.v1`）、快速分组（`pideck.quickGroups.v1`）、激活分组、用户偏好、快速会话索引与消息（`pideck.session.<id>` / `pideck.sessions.idx`） |
-| **应用本地数据** | `utools.getPluginLocalDataPath()`（降级 `~/.pideck/`） | 长期（本机） | **否** | 工作台会话全文与索引（`workbench/`）、快速供应商配置与 Key（`quick.json`）、操作审计 JSONL（`audit/`）、本地引擎与路径覆盖配置（`config.json`）、高频草稿（`state.json`：`pideck.drafts.v1`）、粘贴/发送/生成图片（`images/`，30 天 / 200 MB 上限且随会话清理）、回滚回收目录（`trash/`） |
+| **应用本地数据** | `utools.getPluginLocalDataPath()`（降级 `~/.pideck/`） | 长期（本机） | **否** | 工作台会话全文与索引（`workbench/`）、快速供应商配置与 Key（`quick.json`）、操作审计 JSONL（`audit/`）、本地引擎与路径覆盖配置（`config.json`）、高频草稿与迁移标记（`state.json`：`pideck.drafts.v1` / `pideck.wb.migrated.v1`）、粘贴/发送/生成图片（`images/`，30 天 / 200 MB 上限且随会话清理） |
 | **临时 / 可重建缓存** | `utools.getPluginTempPath()`（降级 `os.tmpdir()` / 浏览器 `localStorage`） | 运行期 / 短期 | **否** | 模型列表缓存（`models`）、技能列表缓存（`skills`）、默认配置缓存（`defaults`）、终端登录/安装临时脚本 |
 | **用户导出文件** | `utools.showSaveDialog()` / `utools.getPath('downloads')` | 用户管理 | **否** | 会话 Markdown 导出、操作记录导出、生成图片另存 |
 

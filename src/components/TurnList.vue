@@ -23,7 +23,7 @@ defineProps({
   quickMode: { type: Boolean, default: false },
   canEdit: { type: Boolean, default: false },
 })
-const emit = defineEmits(['earlier', 'chip', 'copy', 'link', 'preview', 'regenerate', 'installPi', 'openConfig', 'recheckEnv', 'copyImage', 'saveImage', 'rollbackFile', 'rollbackRound', 'edit', 'cancelSubagent'])
+const emit = defineEmits(['earlier', 'chip', 'copy', 'link', 'preview', 'regenerate', 'installPi', 'openConfig', 'recheckEnv', 'copyImage', 'saveImage', 'edit', 'cancelSubagent'])
 </script>
 
 <template>
@@ -106,8 +106,6 @@ const emit = defineEmits(['earlier', 'chip', 'copy', 'link', 'preview', 'regener
       @regenerate="emit('regenerate')"
       @copy-image="emit('copyImage', $event)"
       @save-image="emit('saveImage', $event)"
-      @rollback-file="emit('rollbackFile', $event)"
-      @rollback-round="emit('rollbackRound', $event)"
       @edit="emit('edit', $event)"
       @cancel-subagent="emit('cancelSubagent', $event)"
     />

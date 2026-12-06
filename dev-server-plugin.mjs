@@ -144,11 +144,6 @@ export function piDevApi() {
           catch (e) { res.end(JSON.stringify({ ok: false, error: e.message })) }
           return
         }
-        if (p === 'homedir') {
-          res.setHeader('Content-Type', 'application/json')
-          res.end(JSON.stringify({ homedir: core.os.homedir() }))
-          return
-        }
         if (p === 'models') {
           res.setHeader('Content-Type', 'application/json')
           try { res.end(JSON.stringify(await devRunner.listModelsAsync({ force: url.searchParams.get('force') === '1' }))) }

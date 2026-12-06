@@ -3,7 +3,7 @@ import { mkdtempSync, writeFileSync, mkdirSync, existsSync, rmSync, utimesSync, 
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 
-const { createLocalStore, isAllowedExternalUrl, isPathWithinRoot, resolveSafeOpenTarget } = await import('../shared/local-store.cjs')
+const { createLocalStore, isAllowedExternalUrl, isPathWithinRoot, resolveSafeOpenTarget, resolveWithinRoot, measureUsage } = await import('../shared/local-store.cjs')
 
 let tmpRoot
 let store
@@ -337,6 +337,20 @@ describe('isPathWithinRoot 与 resolveSafeOpenTarget 路径白名单', () => {
     }
   })
 
+  it('resolveWithinRoot 只解析根目录内的相对路径，拒绝绝对路径、.. 穿越与不存在的文件', () => {
+    const ws = join(tmpRoot, 'ws-within')
+    mkdirSync(join(ws, 'sub'), { recursive: true })
+    writeFileSync(join(ws, 'sub', 'a.txt'), 'x')
+    const file = resolveWithinRoot(ws, 'sub/a.txt')
+    expect(file).toBeTruthy()
+    expect(isPathWithinRoot(file, ws)).toBe(true)
+    expect(resolveWithinRoot(ws, '')).toBeTruthy()
+    expect(resolveWithinRoot(ws, '../outside.txt')).toBe('')
+    expect(resolveWithinRoot(ws, join(ws, 'sub', 'a.txt'))).toBe('')
+    expect(resolveWithinRoot(ws, 'sub/missing.txt')).toBe('')
+    expect(resolveWithinRoot(join(tmpRoot, 'missing-root'), 'a.txt')).toBe('')
+  })
+
   it('matchAllowedDir 精确匹配允许目录，拒绝子/父/兄弟目录、普通文件与未授权目录', async () => {
     const { matchAllowedDir } = await import('../shared/local-store.cjs')
     const ws = join(tmpRoot, 'allowed-ws')
@@ -356,5 +370,31 @@ describe('isPathWithinRoot 与 resolveSafeOpenTarget 路径白名单', () => {
     expect(matchAllowedDir(outside, [ws])).toBe('')
     expect(matchAllowedDir(fileInWs, [ws])).toBe('')
     expect(matchAllowedDir('', [ws])).toBe('')
+  })
+})
+
+describe('measureUsage 存储用量统计', () => {
+  it('统计目录与文件占用，缺失项为 0，超过扫描上限时标记截断', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'pideck-usage-'))
+    try {
+      mkdirSync(join(root, 'wb', 'sessions'), { recursive: true })
+      writeFileSync(join(root, 'wb', 'sessions', 'a.json'), '12345')
+      writeFileSync(join(root, 'quick.json'), 'ab')
+      const r = await measureUsage([
+        ['workbench', join(root, 'wb')],
+        ['quick.json', join(root, 'quick.json')],
+        ['missing', join(root, 'none')],
+      ])
+      expect(r.ok).toBe(true)
+      expect(r.truncated).toBe(false)
+      expect(r.total).toBe(7)
+      expect(r.items.find(i => i.key === 'workbench')).toMatchObject({ bytes: 5, files: 1 })
+      expect(r.items.find(i => i.key === 'quick.json')).toMatchObject({ bytes: 2, files: 1 })
+      expect(r.items.find(i => i.key === 'missing')).toMatchObject({ bytes: 0, files: 0 })
+      expect((await measureUsage([['wb', join(root, 'wb')]], { maxFiles: 1 })).truncated).toBe(true)
+      expect(await measureUsage(null)).toMatchObject({ ok: true, total: 0, items: [] })
+    } finally {
+      try { rmSync(root, { recursive: true, force: true }) } catch (_) {}
+    }
   })
 })

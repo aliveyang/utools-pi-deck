@@ -1,5 +1,6 @@
 // 操作审计：本地 append-only JSONL，按天分片，脱敏后写入
 // 约束：记录失败绝不影响主流程；不记录对话全文、文件内容与密钥
+//（工具结果只记长度与是否出错；入参：内置工具只保留路径 / 命令 / 检索词，MCP 等未知工具仅保留白名单定位字段）
 const fs = require('node:fs')
 const fsp = fs.promises
 const path = require('node:path')
@@ -9,20 +10,34 @@ const DEFAULT_ROOT = path.join(os.homedir(), '.pideck', 'audit')
 const DEFAULT_RETENTION_DAYS = 30
 const DEFAULT_MAX_FILE_BYTES = 20 * 1024 * 1024
 const MAX_FIELD = 800
+const MAX_TOOL_ARG = 200
 const CLEAN_INTERVAL = 6 * 3600 * 1000
 const TAIL_READ_BYTES = 4 * 1024 * 1024
 
 const FILE_RE = /^(\d{4}-\d{2}-\d{2})(?:\.(\d+))?\.jsonl$/
 
-// 常见密钥形态：Bearer/JWT、键值对（允许 JSON 引号键）、sk-、GitHub、Slack、Google、AWS、URL 凭据、PEM 私钥
+// 常见密钥形态：Bearer/Basic/JWT、键值对（允许 JSON 引号键）、环境变量风格键名、sk-、GitHub、Slack、Google、AWS、URL 凭据、PEM 私钥
 const REDACT_PATTERNS = [
   { re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*/g, repl: '***[PRIVATE_KEY]***' },
-  { re: /(https?:\/\/[^/\s:@]+:)([^/\s@]+)(@)/gi, repl: '$1***$3' },
+  // 任意协议的 URL 凭据（https://user:pass@host、postgres://app:pass@db 等）
+  { re: /\b([a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:)([^/\s@]+)@/gi, repl: '$1***@' },
   { re: /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, repl: 'Bearer ***' },
+  { re: /\bBasic\s+[A-Za-z0-9+/=]{8,}/gi, repl: 'Basic ***' },
   { re: /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, repl: '***' },
   {
     re: /(["']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password|passwd|authorization|cookie)["']?\s*[:=]\s*["']?)([^\s"',;}\]]{4,})/gi,
     repl: (m, prefix) => prefix + '***',
+  },
+  {
+    // 环境变量 / 配置项风格键名（含以敏感词开头：SECRET_KEY=…、ACCESS_KEY=…、PRIVATE_KEY=…）；
+    // token 用量统计字段（max_tokens=…）不处理
+    re: /\b([A-Za-z_][A-Za-z0-9_.-]{0,64})("?\s*[:=]\s*)("[^"\s]{1,}"|'[^'\s]{1,}'|[^\s"',;}\]]{1,})/g,
+    repl: (m, key, sep, value) => {
+      if (!STRING_SECRET_KEY_RE.test(key) || TOKEN_METRIC_KEY_RE.test(key)) return m
+      // 路径:行号（src/token.ts:42、tests/secret.test.js:12）不是键值对，不能脱敏
+      if (/^\d+$/.test(value) && key.includes('.')) return m
+      return key + sep + '***'
+    },
   },
   { re: /\bsk-[A-Za-z0-9_-]{8,}\b/g, repl: '***' },
   { re: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{10,}\b/g, repl: '***' },
@@ -32,7 +47,10 @@ const REDACT_PATTERNS = [
 ]
 
 const TOKEN_METRIC_KEY_RE = /^(?:max|input|output|total|prompt|completion|cache|cached|reasoning)[_-]?tokens?$/i
-const SENSITIVE_KEY_RE = /(api[_-]?key|access[_-]?token|refresh[_-]?token|^token$|[_-]token$|secret|password|passwd|authorization|cookie)/i
+const SENSITIVE_KEY_RE = /(api[_-]?key|apikey|access[_-]?key|private[_-]?key|credential|bearer|access[_-]?token|refresh[_-]?token|^token$|[_-]token$|secret|password|passwd|authorization|cookie|[_-]key$|^key$)/i
+// 字符串形式的键名判定：允许敏感词出现在开头（SECRET_KEY / ACCESS_KEY 等），
+// 但不把任意 *_key 都打码（避免 public_key / 普通变量名误伤）
+const STRING_SECRET_KEY_RE = /(secret|password|passwd|credential|api[_-]?key|apikey|access[_-]?key|private[_-]?key|token)/i
 
 function redactString(s) {
   let out = s
@@ -40,8 +58,9 @@ function redactString(s) {
   return out
 }
 
-function truncate(s) {
-  return s.length > MAX_FIELD ? s.slice(0, MAX_FIELD) + '…（已截断）' : s
+function truncate(s, max) {
+  const limit = max || MAX_FIELD
+  return s.length > limit ? s.slice(0, limit) + '…（已截断）' : s
 }
 
 function redact(value, depth) {
@@ -79,14 +98,55 @@ function oneLine(v) {
   return String(s).replace(/\s+/g, ' ').trim()
 }
 
-// 工具调用的"人话"摘要，供 UI 直接展示
+// 内置工具入参只保留定位信息（路径 / 命令 / 检索词）；未知工具（MCP 等）只保留白名单定位字段；
+// 文件内容（content/data/body/script 等）与结果正文一律不落盘
+const TOOL_ARG_KEYS = {
+  edit: ['path', 'file_path', 'filePath', 'file'], write: ['path', 'file_path', 'filePath', 'file'],
+  bash: ['command'], powershell: ['command', 'script'],
+  read: ['path', 'file_path', 'filePath', 'file'], ls: ['path'],
+  grep: ['pattern', 'path', 'query'], find: ['pattern', 'path', 'query'],
+}
+const SAFE_TOOL_ARG_KEYS = ['path', 'file_path', 'filePath', 'url', 'uri', 'query', 'pattern', 'server', 'tool', 'name', 'method', 'resource', 'command']
+function summarizeTool(tool) {
+  const t = (tool && typeof tool === 'object') ? tool : {}
+  const args = t.args
+  const keys = TOOL_ARG_KEYS[String(t.name || '')]
+  let summarized = {}
+  if (typeof args === 'string') {
+    // 已知工具的参数串通常是路径 / 命令；未知工具无法判断是否为文件内容，直接丢弃
+    if (keys) summarized = truncate(redactString(args), MAX_TOOL_ARG)
+  } else if (args && typeof args === 'object' && !Array.isArray(args)) {
+    const allow = keys || SAFE_TOOL_ARG_KEYS
+    for (const k of allow) {
+      if (typeof args[k] === 'string' && args[k]) summarized[k] = truncate(redactString(args[k]), MAX_TOOL_ARG)
+    }
+  }
+  let resultChars = Number(t.resultChars) || 0
+  if (!resultChars && t.result != null) {
+    try { resultChars = String(typeof t.result === 'string' ? t.result : JSON.stringify(t.result)).length } catch (_) { resultChars = 0 }
+  }
+  return {
+    name: redactString(String(t.name || 'tool')).slice(0, 80) || 'tool',
+    args: summarized,
+    resultChars,
+    isError: !!t.isError,
+    durationMs: Number(t.durationMs) || 0,
+  }
+}
+
+// 工具调用的"人话"摘要，供 UI 直接展示（兼容旧记录里未摘要化的 args 对象）
 function describe(rec) {
   const t = rec && rec.tool
   if (rec.type === 'tool' && t) {
     const name = t.name || 'tool'
-    if (name === 'edit' || name === 'write') return `修改文件 ${oneLine(t.args).slice(0, 120)}`
-    if (name === 'bash' || name === 'powershell') return `执行命令 ${oneLine(t.args).slice(0, 120)}`
-    if (name === 'read' || name === 'grep' || name === 'find' || name === 'ls') return `读取 ${name} ${oneLine(t.args).slice(0, 80)}`
+    const a = t.args
+    let text = typeof a === 'string' ? a : oneLine(a)
+    if (text === '{}') text = ''
+    const arg = k => (a && typeof a === 'object' && typeof a[k] === 'string' ? a[k] : '')
+    if (name === 'edit' || name === 'write') return `修改文件 ${(arg('path') || text).slice(0, 120)}`
+    if (name === 'bash' || name === 'powershell') return `执行命令 ${(arg('command') || arg('script') || text).slice(0, 120)}`
+    if (name === 'read' || name === 'grep' || name === 'find' || name === 'ls') return `读取 ${name} ${(arg('path') || arg('pattern') || text).slice(0, 80)}`
+    if (name === 'codemode' || /^mcp__/.test(name)) return `调用 MCP 工具 ${name}`
     return `调用 ${name}`
   }
   if (rec.type === 'run') {
@@ -102,18 +162,19 @@ function describe(rec) {
     if (rec.title) bits.push(oneLine(rec.title).slice(0, 120))
     return bits.join(' ')
   }
-  if (rec.type === 'rollback') {
-    const files = Array.isArray(rec.files) ? rec.files.slice(0, 6).join('、') : ''
-    const more = Array.isArray(rec.files) && rec.files.length > 6 ? ` 等 ${rec.files.length} 个` : ''
-    return `回滚${rec.scope === 'round' ? '本轮' : '文件'}：${rec.ok ? '成功' : '失败'} ${files}${more}`
-  }
   if (rec.type === 'extension') {
     return `内置扩展：${rec.action === 'enable' ? '启用' : '停用'}${rec.groupName ? ' · ' + rec.groupName : ''}`
   }
-  if (rec.type === 'data') return rec.action === 'clear-sessions' ? '清空所有对话' : `数据操作：${rec.action || ''}`
+  if (rec.type === 'data') {
+    if (rec.action === 'clear-sessions') return '清空所有对话'
+    const label = DATA_ACTION_LABELS[rec.action] || rec.action || ''
+    return `数据操作：${label}${rec.count ? `（${rec.count}）` : ''}`
+  }
   if (rec.type === 'config') return `模型配置：${rec.provider || ''}`
   return rec.type || '记录'
 }
+
+const DATA_ACTION_LABELS = { 'delete-session': '删除会话', 'delete-pi-session': '清理 pi 会话文件', 'clear-images': '清空图片缓存' }
 
 function parseFile(name) {
   const m = FILE_RE.exec(name)
@@ -175,6 +236,8 @@ function createAudit(options) {
     try {
       const ts = now()
       const rec = redact({ ...entry, ts })
+      // 工具记录只落摘要：入参保留路径 / 命令 / 检索词，结果正文不落盘
+      if (entry && entry.type === 'tool') rec.tool = summarizeTool(entry.tool)
       const line = JSON.stringify(rec) + '\n'
       if (!dirReady) {
         fs.mkdirSync(root, { recursive: true, mode: 0o700 })
@@ -314,4 +377,5 @@ module.exports = {
   createAudit,
   describe,
   redactString,
+  summarizeTool,
 }

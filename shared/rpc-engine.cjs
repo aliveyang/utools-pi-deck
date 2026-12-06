@@ -159,9 +159,9 @@ function createRpcEngine(deps = {}) {
         rec.success === false ? reject(new Error(rec.error || 'RPC 命令失败')) : resolve(rec.data)
         return
       }
-      // 扩展 UI 对话框：登记归属进程，由渲染层应答后回写 extension_ui_response
+      // 扩展 UI 对话框：登记归属进程与原始请求，由渲染层应答后回写 extension_ui_response
       if (rec.type === 'extension_ui_request' && rec.id && UI_DIALOG_METHODS.has(rec.method)) {
-        pendingUi.set(rec.id, e)
+        pendingUi.set(rec.id, { entry: e, request: rec })
       }
       for (const l of e.listeners) { try { l(rec) } catch (_) {} }
     }
@@ -176,7 +176,7 @@ function createRpcEngine(deps = {}) {
       // 挂起中的 RPC 命令立即拒绝，不等 60s 超时；监听器一并清理
       for (const p of e.pending.values()) { try { p.reject(new Error('RPC 进程已退出')) } catch (_) {} }
       e.pending.clear()
-      for (const [id, owner] of pendingUi) { if (owner === e) pendingUi.delete(id) }
+      for (const [id, item] of pendingUi) { if (item && item.entry === e) pendingUi.delete(id) }
       e.listeners.clear()
     }
     child.on('error', die)
@@ -345,7 +345,8 @@ function createRpcEngine(deps = {}) {
   // 应答扩展 UI 对话框（审批门等）：select/input/editor 回 value，confirm 回 confirmed
   function respondUi(id, payload) {
     const key = String(id || '')
-    const entry = pendingUi.get(key)
+    const item = pendingUi.get(key)
+    const entry = item && item.entry
     if (!entry || !entry.alive) { pendingUi.delete(key); return false }
     pendingUi.delete(key)
     const p = payload || {}
@@ -359,6 +360,12 @@ function createRpcEngine(deps = {}) {
     } catch (_) {
       return false
     }
+  }
+
+  // 读取挂起中的原始扩展 UI 请求（供审计使用，不改变挂起状态）
+  function peekUiRequest(id) {
+    const item = pendingUi.get(String(id || ''))
+    return item ? item.request : null
   }
 
   // 通用 RPC 命令：仅对已就绪的常驻进程生效（不阻塞正在运行的 prompt）
@@ -387,7 +394,7 @@ function createRpcEngine(deps = {}) {
       try { e.child.stdin.end() } catch (_) {}
       scheduleForceKill(e.child)
       processes.delete(key)
-      for (const [id, owner] of pendingUi) { if (owner === e) pendingUi.delete(id) }
+      for (const [id, item] of pendingUi) { if (item && item.entry === e) pendingUi.delete(id) }
       removed++
     }
     return removed > 0
@@ -411,7 +418,7 @@ function createRpcEngine(deps = {}) {
   return {
     prewarm, isReady, getCachedDefaults, hasSession, prompt, stop, ensure, keyOf, cleanupIdle, isBusy,
     stopSession,
-    respondUi, command, _processes: processes,
+    respondUi, peekUiRequest, command, _processes: processes,
   }
 }
 

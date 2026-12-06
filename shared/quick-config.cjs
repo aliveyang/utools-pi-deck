@@ -65,6 +65,11 @@ function normalizeBaseUrl(value) {
   return safe.replace(/\/+$/, '')
 }
 
+// 端点的协议 + 域名 + 端口；用于判断更换 Base URL 时是否跨了 origin
+function originOf(url) {
+  try { return new URL(String(url || '')).origin } catch (_) { return '' }
+}
+
 function defaultProvider(preset) {
   return {
     id: preset.id,
@@ -88,7 +93,9 @@ function normalizeProvider(id, raw, now) {
   const baseUrl = normalizeBaseUrl(src.baseUrl) || (preset && preset.baseUrl) || ''
   const model = cleanModel(src.model) || (preset && preset.model) || ''
   const imageModel = cleanModel(src.imageModel) || (preset && preset.imageModel) || ''
-  const apiKey = (typeof src.apiKey === 'string' && src.apiKey.length <= MAX_KEY_LEN && !src.apiKey.startsWith('!'))
+  // 快速模式由本进程直接发起请求、不解析环境变量型凭证：$VAR / ${VAR} 视为未配置
+  const apiKey = (typeof src.apiKey === 'string' && src.apiKey.length <= MAX_KEY_LEN
+    && !src.apiKey.startsWith('!') && keyKind(src.apiKey) !== 'env')
     ? src.apiKey.trim()
     : ''
   return {
@@ -216,13 +223,21 @@ function createQuickConfig(options) {
     const imageModel = req.imageModel !== undefined ? cleanModel(req.imageModel) : ((existing && existing.imageModel) || '')
     const apiKeyInput = req.apiKey
     let apiKey = (existing && existing.apiKey) || ''
-    if (typeof apiKeyInput === 'string' && apiKeyInput.trim()) {
+    // 本次请求是否显式填写了 Key（照提示重填同一个 Key 也算重新确认）
+    const providedKey = typeof apiKeyInput === 'string' && !!apiKeyInput.trim()
+    if (providedKey) {
       const next = apiKeyInput.trim()
       if (next.startsWith('!')) return { ok: false, error: '安全限制：不支持以 ! 开头的命令型凭证' }
+      if (keyKind(next) === 'env') return { ok: false, error: '快速模式不支持环境变量型 Key，请直接填写 API Key' }
       if (next.length > MAX_KEY_LEN) return { ok: false, error: 'API Key 过长' }
       apiKey = next
     }
     if (req.clearKey === true) apiKey = ''
+    // 未重新填写 Key（沿用旧值）且端点的协议 / 域名 / 端口已变时拒绝，避免已保存的 Key 被发往新的地址
+    if (existing && !providedKey && keyKind(apiKey) === 'literal'
+      && originOf(baseUrl) !== originOf(existing.baseUrl)) {
+      return { ok: false, error: 'Base URL 的协议、域名或端口已变更，请重新填写 API Key（已保存的 Key 不会发往新地址）' }
+    }
     st.providers[id] = {
       id, name, baseUrl, apiKey, model, imageModel,
       vision: req.vision === undefined ? !!(existing && existing.vision) : !!req.vision,

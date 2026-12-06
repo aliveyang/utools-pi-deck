@@ -126,6 +126,8 @@ if (!core || !localStoreMod) {
     removeSkillDir: () => ({ ok: false, error: 'pi-core 加载失败' }),
     listModelsAsync: () => Promise.resolve([]),
     listFilesAsync: () => Promise.resolve([]),
+    readWorkspaceFile: () => Promise.resolve({ ok: false, error: 'pi-core 加载失败' }),
+    revealWorkspacePath: () => false,
     detectContextFiles: () => [], getDefaults: () => Promise.resolve({}),
     getEnvAsync: () => Promise.resolve({ ok: false, errorCode: '', error: 'pi-core 加载失败', agentDir: '', configs: [] }),
     deletePiSession: () => ({ ok: false, removed: 0 }),
@@ -138,7 +140,6 @@ if (!core || !localStoreMod) {
     stopSessionRpc: () => false,
     cancelSubagent: () => Promise.reject(new Error('pi-core 加载失败')),
     hasPiSessionFile: () => false,
-    auditRollback: () => false,
     auditExtensionChange: () => false,
     storageUsageAsync: () => Promise.resolve({ ok: false, total: 0, items: [] }),
     getQueueState: () => ({ active: 0, max: 2, queue: [] }),
@@ -153,7 +154,6 @@ if (!core || !localStoreMod) {
     pickExecutable: () => ({ ok: false, error: 'pi-core 加载失败' }),
     clearExecutable: () => ({ ok: false, error: 'pi-core 加载失败' }),
     isWorkspaceApproved: () => false,
-    homedir: () => os.homedir(),
     auditTail: () => [], auditTailAsync: () => Promise.resolve([]),
     auditExport: () => '', auditExportAsync: () => Promise.resolve(''),
     auditDir: () => '', auditClear: () => ({ removed: 0, failed: 0 }),
@@ -182,8 +182,6 @@ if (!core || !localStoreMod) {
     wbClear: () => [],
     gitRepo: () => false,
     gitSummary: () => ({ ok: false, notGit: true }),
-    gitRollbackFile: () => ({ ok: false, notGit: true }),
-    gitRollbackRound: () => ({ ok: false, notGit: true }),
   }
 } else {
   boot()
@@ -335,44 +333,37 @@ function boot() {
     if (t.mcp === 'servers' && String(t.mcpServers || '').trim()) return true
     return !!t.ext
   }
+  // 审批门缺失时必须拒绝（fail-closed）：需要审批的权限 = 内置写 / 命令工具，或任何会引入 MCP 工具的开关
+  const APPROVAL_GATE_MISSING = '审批门扩展缺失，已阻止含写文件 / 执行命令 / MCP 权限的运行，请重新安装 PiDeck 后重试'
+  function needsApprovalGate(tool) {
+    const t = tool || {}
+    if ((t.list || []).some(n => CHECKPOINT_TOOLS.has(n))) return true
+    if (t.mcp === 'all') return true
+    if (t.mcp === 'servers' && String(t.mcpServers || '').trim()) return true
+    return false
+  }
   function getGitTools() {
     const mod = getGitToolsMod()
     return mod || null
   }
-  function gitTrashDir() {
-    const { localRoot } = getPluginRoots()
-    return localRoot ? path.join(localRoot, 'trash') : path.join(os.homedir(), '.pideck', 'trash')
-  }
-  // 快照中的 ref 只允许 7-40 位十六进制，防止渲染层传入 git 选项
+  // 快照中的 ref 只允许 7-64 位十六进制（兼容 SHA-1 / SHA-256 仓库），防止渲染层传入 git 选项
   function sanitizeSnapshot(snap) {
     const s = (snap && typeof snap === 'object') ? snap : {}
-    const hex = v => (typeof v === 'string' && /^[0-9a-f]{7,40}$/i.test(v)) ? v : ''
-    return { ok: true, head: hex(s.head), stash: hex(s.stash), at: Number(s.at) || 0 }
-  }
-
-  function sanitizeQuickMessages(messages) {
-    if (!Array.isArray(messages)) return null
-    const out = []
-    for (const m of messages.slice(0, 100)) {
-      if (!m || typeof m !== 'object') continue
-      const role = m.role === 'system' || m.role === 'assistant' ? m.role : 'user'
-      if (typeof m.content === 'string') {
-        if (m.content.length > 200000) return null
-        out.push({ role, content: m.content })
-      } else if (Array.isArray(m.content)) {
-        const parts = []
-        for (const p of m.content.slice(0, 10)) {
-          if (!p || typeof p !== 'object') continue
-          if (p.type === 'text' && typeof p.text === 'string') {
-            parts.push({ type: 'text', text: p.text.slice(0, 100000) })
-          } else if (p.type === 'image_url' && p.image_url && typeof p.image_url.url === 'string' && /^data:image\//i.test(p.image_url.url)) {
-            if (p.image_url.url.length <= 30 * 1024 * 1024) parts.push({ type: 'image_url', image_url: { url: p.image_url.url } })
-          }
-        }
-        if (parts.length) out.push({ role, content: parts })
+    const hex = v => (typeof v === 'string' && /^[0-9a-f]{7,64}$/i.test(v)) ? v : ''
+    // 未跟踪文件哈希：用于区分快照前已存在与本轮新增，最多保留 1000 条；
+    // 大文件可能以 size+mtime 指纹（s:<size>:<mtime>）代替内容哈希
+    const untracked = {}
+    if (s.untracked && typeof s.untracked === 'object' && !Array.isArray(s.untracked)) {
+      let n = 0
+      for (const [rel, hash] of Object.entries(s.untracked)) {
+        if (n >= 1000) break
+        if (typeof rel !== 'string' || !rel || rel.length > 1024 || /[\r\n\0]/.test(rel)) continue
+        if (typeof hash !== 'string' || !/^([0-9a-f]{40,64}|s:\d{1,15}:\d{1,20})$/i.test(hash)) continue
+        untracked[rel] = hash
+        n++
       }
     }
-    return out
+    return { ok: true, head: hex(s.head), stash: hex(s.stash), untracked, at: Number(s.at) || 0 }
   }
 
   function quickProviderOrError(providerId) {
@@ -385,7 +376,8 @@ function boot() {
 
   // 渲染层可访问的缓存与本机状态 key 白名单（禁止读写内部路径/任意膨胀数据）
   const RENDERER_CACHE_KEY_RE = /^(models|skills|defaults|env|auth_[a-z0-9_-]{1,35})$/i
-  const RENDERER_LOCAL_KEY_RE = /^pideck\.drafts\.v1$/
+  // 本机状态仅放行草稿与「工作台会话已迁移」标记（二者都是本机状态，不进入同步库）
+  const RENDERER_LOCAL_KEY_RE = /^(pideck\.drafts\.v1|pideck\.wb\.migrated\.v1)$/
   const MAX_LOCAL_VALUE_BYTES = 512 * 1024
   function isRendererCacheKey(key) {
     return RENDERER_CACHE_KEY_RE.test(String(key || ''))
@@ -530,6 +522,30 @@ function boot() {
     const a = getAudit()
     if (!a) return false
     try { return a.record(entry) } catch (_) { return false }
+  }
+
+  // 删除 pi 会话文件属于数据操作：在 Node 侧按真实删除结果记审计
+  function auditPiSessionRemoval(result, ids) {
+    const r = (result && typeof result === 'object') ? result : {}
+    if (r.removed) {
+      const list = (Array.isArray(ids) ? ids : [ids])
+        .map(x => String(x || '').trim()).filter(Boolean).slice(0, 100)
+      auditRecord({ type: 'data', action: 'delete-pi-session', count: Number(r.removed) || 0, sessionIds: list })
+    }
+    return result
+  }
+
+  // 审批审计：工具名与标题优先取 rpc-engine 保存的原始 extension_ui_request，
+  // 渲染层传入的 meta 仅作后备，避免审计内容可被页面任意伪造。
+  function approvalAuditFields(meta, request) {
+    const m = (meta && typeof meta === 'object') ? meta : {}
+    const req = (request && typeof request === 'object') ? request : {}
+    const rawTitle = String(req.title || req.message || m.title || '')
+    const tag = /\[tool:([A-Za-z0-9_.:-]{1,80})\]/.exec(rawTitle)
+    return {
+      tool: (String(req.toolName || '').trim() || String(m.tool || '').trim() || (tag ? tag[1] : '')).slice(0, 40),
+      title: rawTitle.replace(/\[tool:[A-Za-z0-9_.:-]{1,80}\]\s*/g, '').trim().slice(0, 300),
+    }
   }
 
   let _runnerInstance = null
@@ -946,11 +962,14 @@ function boot() {
       if (!safeCwd) {
         throw new Error(`工作目录「${o.cwd || ''}」尚未在本机授权，请在设置中点击「选择」重新授权`)
       }
-      const safeFiles = resolveAllowedRunFiles(o.files, safeCwd)
       const nextTool = (o.tool && typeof o.tool === 'object')
         ? { ...o.tool, skillPaths: filterAllowedSkillPaths(o.tool.skillPaths, safeCwd) }
         : o.tool
-      return getRunner().run({ ...o, cwd: safeCwd, files: safeFiles, tool: nextTool, extensions: workbenchExtensions(nextTool) }, handlers)
+      const extensions = workbenchExtensions(nextTool)
+      // 审批门扩展缺失时拒绝带写 / 命令 / MCP 权限的运行，避免无门禁执行（先于附件落盘等副作用）
+      if (needsApprovalGate(nextTool) && !getApprovalExtensionPath()) throw new Error(APPROVAL_GATE_MISSING)
+      const safeFiles = resolveAllowedRunFiles(o.files, safeCwd)
+      return getRunner().run({ ...o, cwd: safeCwd, files: safeFiles, tool: nextTool, extensions }, handlers)
     },
     cancel: () => (_runnerInstance ? _runnerInstance.cancel() : false),
     cancelRun: id => (_runnerInstance ? _runnerInstance.cancel(id) : false),
@@ -959,65 +978,42 @@ function boot() {
     respondExtensionUi: (id, payload, meta) => {
       const eng = getRpcEngine()
       if (!eng || !eng.respondUi) return false
+      // 原始请求在应答前读取：工具名/标题以 pi 发来的 extension_ui_request 为准
+      const request = eng.peekUiRequest ? eng.peekUiRequest(id) : null
       const ok = eng.respondUi(id, payload)
-      if (ok && meta && typeof meta === 'object') {
+      if (ok && (request || (meta && typeof meta === 'object'))) {
+        const m = (meta && typeof meta === 'object') ? meta : {}
+        const fields = approvalAuditFields(m, request)
         auditRecord({
           type: 'approval',
-          sessionId: String(meta.sessionId || '').slice(0, 80),
-          cwd: String(meta.cwd || '').slice(0, 300),
-          tool: String(meta.tool || '').slice(0, 40),
-          title: String(meta.title || '').slice(0, 300),
-          decision: String(meta.decision || '').slice(0, 20),
+          sessionId: String(m.sessionId || '').slice(0, 80),
+          cwd: String(m.cwd || '').slice(0, 300),
+          tool: fields.tool,
+          title: fields.title,
+          decision: String(m.decision || '').slice(0, 20),
         })
       }
       return ok
     },
-    // MCP 管理：直接读写 mcp.json（不执行服务器命令）；列表额外用 pi 读取连接状态
+    // MCP 管理：直接读写 mcp.json（不执行服务器命令）；列表只读配置，连接状态由 mcpTestAsync 在用户主动测试时获取
     mcpListAsync: cwd => {
       const safeCwd = resolveAllowedWorkspaceCwd(cwd, { allowEmpty: true })
       if (safeCwd === null) return Promise.resolve({ ok: false, error: '工作目录尚未授权', servers: [] })
       const store = getMcpStore(safeCwd || core.resolveCwd(''))
-      let configured = []
-      let storeError = ''
-      if (store) {
-        try { configured = store.list() } catch (e) { storeError = String((e && e.message) || e) }
+      if (!store) return Promise.resolve({ ok: false, error: 'MCP 配置模块加载失败', servers: [] })
+      try {
+        const r = store.listWithErrors ? store.listWithErrors() : { servers: store.list(), errors: [] }
+        const errors = Array.isArray(r.errors) ? r.errors : []
+        return Promise.resolve({
+          ok: errors.length === 0,
+          servers: Array.isArray(r.servers) ? r.servers : [],
+          ...(errors.length ? {
+            error: errors.map(x => `${x.scope === 'project' ? '项目级' : '全局'}：${x.error}`).join('；'),
+          } : {}),
+        })
+      } catch (e) {
+        return Promise.resolve({ ok: false, error: String((e && e.message) || e), servers: [] })
       }
-      // 固定只读命令，不接受渲染层参数，仅用于补充连接状态与工具列表
-      return ensurePiConfiguredAsync()
-        .then(() => core.resolvePi())
-        .then(({ node, cli }) => new Promise(resolve => {
-          execFile(node, [cli, 'mcp', 'list', '--json'], {
-            cwd: safeCwd || core.resolveCwd(''), windowsHide: true, timeout: 30000, maxBuffer: 4 * 1024 * 1024,
-          }, (err, stdout, stderr) => {
-            let live = []
-            const text = String(stdout || '').trim()
-            if (text) {
-              const tryParse = s => {
-                try {
-                  const d = JSON.parse(s)
-                  return Array.isArray(d) ? d : (Array.isArray(d.servers) ? d.servers : null)
-                } catch (_) { return null }
-              }
-              live = tryParse(text) || []
-              if (!live.length) {
-                const start = Math.min(...[text.indexOf('{'), text.indexOf('[')].filter(i => i >= 0))
-                if (Number.isFinite(start)) live = tryParse(text.slice(start)) || []
-              }
-            }
-            const byName = new Map(configured.map(s => [s.name, s]))
-            for (const s of live) {
-              const name = s && (s.name || s.id || s.server)
-              if (!name) continue
-              byName.set(name, { ...(byName.get(name) || {}), ...s, name, scope: s.scope || (byName.get(name) || {}).scope || 'global' })
-            }
-            resolve({
-              ok: true,
-              servers: [...byName.values()],
-              error: storeError || (err ? String(stderr || (err && err.message) || '').slice(0, 500) : ''),
-            })
-          })
-        }))
-        .catch(e => ({ ok: configured.length > 0, servers: configured, error: storeError || String((e && e.message) || e) }))
     },
     mcpSaveAsync: (input, cwd) => {
       const safeCwd = resolveAllowedWorkspaceCwd(cwd, { allowEmpty: true })
@@ -1043,7 +1039,8 @@ function boot() {
         return Promise.resolve({ ok: false, error: String((e && e.message) || e) })
       }
     },
-    // 测试单个 MCP 服务器：用固定只读的 pi mcp list --json 读取该服务器的连接状态与工具
+    // 测试 MCP 服务器连接（仅用户主动点击时触发）：用固定的 pi mcp list --json 读取连接状态与工具，
+    // 该命令会实际拉起已启用的服务器进程
     mcpTestAsync: (name, cwd) => {
       const id = String(name || '').trim()
       if (!/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(id)) return Promise.resolve({ ok: false, error: '服务名不合法' })
@@ -1055,16 +1052,8 @@ function boot() {
           execFile(node, [cli, 'mcp', 'list', '--json'], {
             cwd: safeCwd || core.resolveCwd(''), windowsHide: true, timeout: 30000, maxBuffer: 4 * 1024 * 1024,
           }, (err, stdout, stderr) => {
-            const text = String(stdout || '').trim()
-            let servers = []
-            if (text) {
-              try { const d = JSON.parse(text); servers = Array.isArray(d) ? d : (Array.isArray(d.servers) ? d.servers : []) } catch (_) {
-                const start = Math.min(...[text.indexOf('{'), text.indexOf('[')].filter(i => i >= 0))
-                if (Number.isFinite(start)) {
-                  try { const d = JSON.parse(text.slice(start)); servers = Array.isArray(d) ? d : (Array.isArray(d.servers) ? d.servers : []) } catch (_) {}
-                }
-              }
-            }
+            const mod = getMcpStoreMod()
+            const servers = mod ? mod.parseListOutput(stdout) : []
             const s = servers.find(x => x && (x.name || x.id || x.server) === id)
             if (!s) {
               const msg = err ? String(stderr || (err && err.message) || '测试失败').slice(0, 800) : '服务器未在 pi 配置中（保存后需重新测试）'
@@ -1108,13 +1097,20 @@ function boot() {
         ? { ...f.tool, skillPaths: filterAllowedSkillPaths(f.tool.skillPaths, safeCwd) }
         : undefined
       const safeFlags = core.applyLeanSystemPrompt({ tool, sessionId: sid, systemPrompt: '', extensions: workbenchExtensions(tool) })
+      // 与 run() / prewarmRpc() 一致：需要审批的权限已开启而审批门扩展缺失时，不以该权限拉起 RPC 进程
+      if (needsApprovalGate(tool) && !getApprovalExtensionPath()) return Promise.reject(new Error(APPROVAL_GATE_MISSING))
       const eng = getRpcEngine()
       if (!eng || !eng.command) return Promise.reject(new Error('RPC 引擎未加载'))
       return eng.command(safeCwd, safeFlags, cmd)
     },
     saveImage: dataUrl => getStore().saveImage(dataUrl),
     deleteImages: paths => getStore().deleteImages(paths),
-    clearImages: () => getStore().clearImages(),
+    clearImages: () => {
+      const removed = getStore().clearImages()
+      // 未删除任何文件时不记审计
+      if (removed) auditRecord({ type: 'data', action: 'clear-images', count: removed })
+      return removed
+    },
     pickFolder,
     pickFiles,
     pickExecutable,
@@ -1146,6 +1142,42 @@ function boot() {
       if (!safe) return Promise.resolve([])
       return core.listFilesAsync(safe, query)
     },
+    // 工作区文件快捷预览：只读当前已授权工作区内的文本文件，大小受限且拒绝二进制
+    readWorkspaceFile: (cwd, rel) => {
+      const safeCwd = resolveAllowedWorkspaceCwd(cwd)
+      if (!safeCwd) return Promise.resolve({ ok: false, error: '工作目录尚未授权' })
+      const target = localStoreMod.resolveWithinRoot(safeCwd, rel)
+      if (!target) return Promise.resolve({ ok: false, error: '文件不在当前工作区内' })
+      try {
+        const st = fs.statSync(target)
+        if (!st.isFile()) return Promise.resolve({ ok: false, error: '仅支持预览文件' })
+        if (st.size > 512 * 1024) return Promise.resolve({ ok: false, error: '文件超过 512KB，请在文件夹中打开' })
+        const buf = fs.readFileSync(target)
+        if (buf.includes(0)) return Promise.resolve({ ok: false, error: '二进制文件不支持预览' })
+        return Promise.resolve({ ok: true, path: String(rel || ''), size: st.size, text: buf.toString('utf8') })
+      } catch (e) {
+        return Promise.resolve({ ok: false, error: String((e && e.message) || e) })
+      }
+    },
+    // 在工作区根目录或文件所在文件夹中定位：目录打开，文件只做文件夹定位
+    revealWorkspacePath: (cwd, rel) => {
+      const safeCwd = resolveAllowedWorkspaceCwd(cwd)
+      if (!safeCwd) return false
+      const target = localStoreMod.resolveWithinRoot(safeCwd, rel)
+      if (!target) return false
+      try {
+        const st = fs.statSync(target)
+        if (st.isDirectory() && window.utools && window.utools.shellOpenPath) {
+          Promise.resolve(window.utools.shellOpenPath(target)).catch(() => {})
+          return true
+        }
+        if (st.isFile() && window.utools && window.utools.shellShowItemInFolder) {
+          window.utools.shellShowItemInFolder(target)
+          return true
+        }
+      } catch (_) {}
+      return false
+    },
     detectContextFiles: cwd => {
       const safe = resolveAllowedWorkspaceCwd(cwd, { allowEmpty: true })
       if (safe === null) return []
@@ -1157,8 +1189,8 @@ function boot() {
       ensurePiConfigured()
       return core.getDefaults(safe)
     },
-    deletePiSession: id => core.deletePiSession(id),
-    deletePiSessions: ids => (core.deletePiSessions ? core.deletePiSessions(ids) : { ok: false, removed: 0 }),
+    deletePiSession: id => auditPiSessionRemoval(core.deletePiSession(id), [id]),
+    deletePiSessions: ids => auditPiSessionRemoval(core.deletePiSessions ? core.deletePiSessions(ids) : { ok: false, removed: 0 }, ids),
     getEnvAsync: () => ensurePiConfiguredAsync()
       .then(() => core.getEnvAsync())
       .then(env => {
@@ -1197,18 +1229,6 @@ function boot() {
       if (!core.PI_SESSION_ID_RE.test(sid)) return false
       try { return !!core.hasPiSession(sid) } catch (_) { return false }
     },
-    auditRollback: entry => {
-      const e = (entry && typeof entry === 'object') ? entry : {}
-      return auditRecord({
-        type: 'rollback',
-        sessionId: String(e.sessionId || '').slice(0, 80),
-        cwd: String(e.cwd || '').slice(0, 300),
-        scope: String(e.scope || '').slice(0, 20),
-        files: Array.isArray(e.files) ? e.files.slice(0, 50).map(x => String(x).slice(0, 200)) : [],
-        ok: !!e.ok,
-        action: String(e.action || '').slice(0, 40),
-      })
-    },
     auditExtensionChange: entry => {
       const e = (entry && typeof entry === 'object') ? entry : {}
       return auditRecord({
@@ -1221,56 +1241,17 @@ function boot() {
     storageUsageAsync: () => {
       const { localRoot } = getPluginRoots()
       const root = localRoot || path.join(os.homedir(), '.pideck')
-      const MAX_FILES = 30000
-      let scanned = 0
-      async function sizeOf(target) {
-        let bytes = 0
-        let files = 0
-        async function walk(p) {
-          if (scanned >= MAX_FILES) return
-          let entries = []
-          try { entries = await fs.promises.readdir(p, { withFileTypes: true }) } catch (_) { return }
-          for (const ent of entries) {
-            if (scanned >= MAX_FILES) return
-            const full = path.join(p, ent.name)
-            if (ent.isSymbolicLink()) continue
-            if (ent.isDirectory()) { await walk(full); continue }
-            if (!ent.isFile()) continue
-            try {
-              const st = await fs.promises.stat(full)
-              bytes += st.size
-              files++
-              scanned++
-            } catch (_) {}
-          }
-        }
-        try {
-          const st = await fs.promises.stat(target)
-          if (st.isFile()) return { bytes: st.size, files: 1 }
-        } catch (_) {
-          return { bytes: 0, files: 0 }
-        }
-        await walk(target)
-        return { bytes, files }
-      }
-      const dirs = [
+      const entries = [
         ['workbench', path.join(root, 'workbench')],
         ['images', path.join(root, 'images')],
         ['audit', path.join(root, 'audit')],
-        ['trash', path.join(root, 'trash')],
-      ]
-      const files = [
         ['quick.json', path.join(root, 'quick.json')],
         ['config.json', path.join(root, 'config.json')],
         ['state.json', path.join(root, 'state.json')],
       ]
-      return Promise.all([
-        ...dirs.map(async ([key, p]) => ({ key, ...(await sizeOf(p)) })),
-        ...files.map(async ([key, p]) => ({ key, ...(await sizeOf(p)) })),
-      ]).then(items => {
-        const total = items.reduce((s, x) => s + (x.bytes || 0), 0)
-        return { ok: true, root, total, items, truncated: scanned >= MAX_FILES }
-      }).catch(e => ({ ok: false, error: String((e && e.message) || e), total: 0, items: [] }))
+      return localStoreMod.measureUsage(entries)
+        .then(r => ({ ...r, root }))
+        .catch(e => ({ ok: false, error: String((e && e.message) || e), total: 0, items: [] }))
     },
     quickState: () => {
       const c = getQuickConfig()
@@ -1310,10 +1291,10 @@ function boot() {
       const fail = msg => setTimeout(() => { try { h.onError && h.onError(msg) } catch (_) {} }, 0)
       const r = quickProviderOrError(o.providerId)
       if (r.error) { fail(r.error); return { cancel: () => {} } }
-      const messages = sanitizeQuickMessages(o.messages)
-      if (!messages || !messages.length) { fail('消息为空或超出限制'); return { cancel: () => {} } }
       const api = getQuickApi()
       if (!api) { fail('快速模式 API 模块加载失败'); return { cancel: () => {} } }
+      const messages = api.sanitizeMessages(o.messages)
+      if (!messages || !messages.length) { fail('消息为空或超出限制'); return { cancel: () => {} } }
       return api.chat(r.provider, {
         model: o.model,
         messages,
@@ -1430,12 +1411,28 @@ function boot() {
       }
       return getStore().writeLocal(key, value)
     },
-    // 工作台本地会话（同步文件读写，不经 dbStorage/云同步）
+    // 工作台本地会话（同步文件读写，不经 dbStorage/云同步）；删除类操作在 Node 侧记审计
     wbList: () => { const s = getWbStore(); return s ? s.list() : [] },
     wbGet: id => { const s = getWbStore(); return s ? s.get(id) : null },
     wbSave: session => { const s = getWbStore(); return s ? s.save(session) : false },
-    wbRemove: id => { const s = getWbStore(); return s ? s.remove(id) : null },
-    wbClear: () => { const s = getWbStore(); return s ? s.clear() : [] },
+    wbRemove: id => {
+      const s = getWbStore()
+      const r = s ? s.remove(id) : null
+      // 审计按会话记录（count=1），同时保留实际删除的文件数，便于定位被删的是哪个会话
+      if (r && r.removed) {
+        auditRecord({ type: 'data', action: 'delete-session', count: 1, sessionId: String(id || '').slice(0, 80), files: Number(r.removed) || 0 })
+      }
+      return r ? r.session : null
+    },
+    wbClear: () => {
+      const s = getWbStore()
+      const r = s ? s.clear() : null
+      if (r && r.removed) {
+        const count = Array.isArray(r.sessions) ? r.sessions.length : 1
+        auditRecord({ type: 'data', action: 'clear-sessions', count, files: Number(r.removed) || 0 })
+      }
+      return r ? r.sessions : []
+    },
     // Git 快照 / 本轮 diff / 单文件与单轮回滚（仅 Git 仓库）
     gitRepo: cwd => {
       const safe = resolveAllowedWorkspaceCwd(cwd)
@@ -1449,20 +1446,6 @@ function boot() {
       const g = getGitTools()
       if (!g) return { ok: false, error: 'git 模块加载失败' }
       try { return g.summary(safe, sanitizeSnapshot(snap)) } catch (e) { return { ok: false, error: String((e && e.message) || e) } }
-    },
-    gitRollbackFile: (cwd, snap, rel) => {
-      const safe = resolveAllowedWorkspaceCwd(cwd)
-      if (!safe) return { ok: false, error: '工作目录尚未授权' }
-      const g = getGitTools()
-      if (!g) return { ok: false, error: 'git 模块加载失败' }
-      try { return g.rollbackFile(safe, sanitizeSnapshot(snap), rel, gitTrashDir()) } catch (e) { return { ok: false, error: String((e && e.message) || e) } }
-    },
-    gitRollbackRound: (cwd, snap, paths) => {
-      const safe = resolveAllowedWorkspaceCwd(cwd)
-      if (!safe) return { ok: false, error: '工作目录尚未授权' }
-      const g = getGitTools()
-      if (!g) return { ok: false, error: 'git 模块加载失败' }
-      try { return g.rollbackRound(safe, sanitizeSnapshot(snap), paths, gitTrashDir()) } catch (e) { return { ok: false, error: String((e && e.message) || e) } }
     },
     // RPC 引擎与配置（setConfig 仅接受引擎偏好，路径只能经 pickExecutable/clearExecutable 变更）
     getConfig: () => sanitizePublicConfig(getStore().loadConfig()),
@@ -1484,6 +1467,8 @@ function boot() {
         ? { ...flags, tool: { ...flags.tool, skillPaths: filterAllowedSkillPaths(flags.tool.skillPaths, safeCwd) } }
         : { ...(flags || {}) }
       safeFlags.extensions = workbenchExtensions(safeFlags.tool)
+      // 审批门扩展缺失时不预热需要审批的权限（随后的 run() 会给出明确错误）
+      if (needsApprovalGate(safeFlags.tool) && !getApprovalExtensionPath()) return Promise.resolve(false)
       return ensurePiConfiguredAsync()
         .then(() => core.resolvePiAsync())
         .then(() => eng.prewarm(safeCwd, core.applyLeanSystemPrompt(safeFlags)))
@@ -1500,7 +1485,7 @@ function boot() {
       safeFlags.extensions = workbenchExtensions(safeFlags.tool)
       return (eng && eng.getCachedDefaults) ? eng.getCachedDefaults(safeCwd, core.applyLeanSystemPrompt(safeFlags)) : null
     },
-    // 操作审计：本地 JSONL，脱敏、按天分片（写入仅限 runner 内部，不向渲染层开放）
+    // 操作审计：本地 JSONL，脱敏、按天分片（审计写入只在 Node 侧触发：runner / 审批 / 回滚 / 数据操作；渲染层仅可记录扩展开关）
     auditTail: n => { const a = getAudit(); return a ? a.tail(n) : [] },
     auditTailAsync: n => { const a = getAudit(); return (a && a.tailAsync) ? a.tailAsync(n) : Promise.resolve(a ? a.tail(n) : []) },
     auditExport: days => { const a = getAudit(); return a ? a.exportMd(days) : '' },
@@ -1534,7 +1519,6 @@ function boot() {
       .then(() => core.resolvePiAsync())
       .then(r => ({ ok: true, ...r }))
       .catch(e => ({ ok: false, error: String(e.message || e) })),
-    homedir: () => os.homedir(),
   }
 
   perf.preloadEnd = perfNow()

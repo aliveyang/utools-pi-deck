@@ -1,6 +1,9 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest'
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest'
 import http from 'node:http'
-import { createQuickApi } from '../shared/quick-api.cjs'
+import dns from 'node:dns'
+import {
+  createQuickApi, isAllowedImageUrl, isPrivateHost, sanitizeMessages, resolveAllowedImageUrl,
+} from '../shared/quick-api.cjs'
 
 let server
 let port
@@ -61,6 +64,23 @@ beforeAll(async () => {
         res.write(sseChunk({ choices: [{ delta: { content: '，世界' } }], usage: { prompt_tokens: 3, completion_tokens: 4, total_tokens: 7 } }))
         res.write('data: [DONE]\n\n')
         res.end()
+        return
+      }
+      if (url === '/img.png') {
+        res.writeHead(200, { 'content-type': 'image/png' })
+        res.end(Buffer.from('fake-png'))
+        return
+      }
+      // 生图返回远程 url：与供应商同主机同端口
+      if (url === '/urlgen/images/generations') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ data: [{ url: `http://127.0.0.1:${port}/img.png`, revised_prompt: 'r' }] }))
+        return
+      }
+      // 生图返回远程 url：与供应商同主机但不同端口的内网地址
+      if (url === '/urlbad/images/generations') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ data: [{ url: 'http://127.0.0.1:1/img.png' }] }))
         return
       }
       res.writeHead(404, { 'content-type': 'application/json' })
@@ -159,5 +179,103 @@ describe('quick-api', () => {
       })
     })
     expect(err).toContain('模型')
+  })
+
+  it('生图 url 结果：与供应商同源可下载，其他内网地址被拒绝', async () => {
+    const ok = await api.generateImage(provider('/urlgen'), { model: 'img-1', prompt: 'cat' })
+    expect(ok.ok).toBe(true)
+    expect(ok.images[0].dataUrl.startsWith('data:image/png;base64,')).toBe(true)
+    const bad = await api.generateImage(provider('/urlbad'), { model: 'img-1', prompt: 'cat' })
+    expect(bad.ok).toBe(false)
+    expect(bad.error).toContain('不被允许')
+  })
+
+  it('isAllowedImageUrl 仅放行 https 公网主机或与供应商同源的地址', () => {
+    const local = { baseUrl: 'http://192.168.1.8:11434/v1' }
+    expect(isAllowedImageUrl('https://cdn.example.com/x.png', local)).toBe(true)
+    expect(isAllowedImageUrl('http://192.168.1.8:11434/x.png', local)).toBe(true)
+    expect(isAllowedImageUrl('http://192.168.1.8:8080/x.png', local)).toBe(false)
+    // 同主机同端口但协议不同：不算同源，内网地址仍被拒绝
+    expect(isAllowedImageUrl('http://192.168.1.8:11434/x.png', { baseUrl: 'https://192.168.1.8:11434/v1' })).toBe(false)
+    // 真实路径：new URL() 会把 IPv4 映射地址规范成十六进制；带尾点的 localhost 仍是本机
+    expect(isAllowedImageUrl('https://[::ffff:127.0.0.1]/x.png', local)).toBe(false)
+    expect(isAllowedImageUrl('https://[::ffff:192.168.1.8]/x.png', local)).toBe(false)
+    expect(isAllowedImageUrl('https://[::ffff:8.8.8.8]/x.png', local)).toBe(true)
+    expect(isAllowedImageUrl('https://localhost./x.png', local)).toBe(false)
+    expect(isAllowedImageUrl('http://169.254.169.254/latest/meta-data', local)).toBe(false)
+    expect(isAllowedImageUrl('https://10.0.0.5/x.png', local)).toBe(false)
+    expect(isAllowedImageUrl('https://[::1]/x.png', local)).toBe(false)
+    expect(isAllowedImageUrl('https://[fd00::1]/x.png', local)).toBe(false)
+    // IPv4 兼容 / 转换、NAT64、6to4 与站点本地：都会把内网 IPv4 藏进 IPv6 地址
+    expect(isAllowedImageUrl('https://[::127.0.0.1]/x.png', local)).toBe(false)
+    expect(isAllowedImageUrl('https://[::7f00:1]/x.png', local)).toBe(false)
+    expect(isAllowedImageUrl('https://[::ffff:0:192.168.1.8]/x.png', local)).toBe(false)
+    expect(isAllowedImageUrl('https://[64:ff9b::a9fe:a9fe]/x.png', local)).toBe(false)
+    expect(isAllowedImageUrl('https://[2002:7f00:1::]/x.png', local)).toBe(false)
+    expect(isAllowedImageUrl('https://[fec0::1]/x.png', local)).toBe(false)
+    expect(isAllowedImageUrl('https://localhost/x.png', local)).toBe(false)
+    expect(isAllowedImageUrl('file:///etc/passwd', local)).toBe(false)
+    expect(isAllowedImageUrl('not a url', local)).toBe(false)
+
+    expect(isPrivateHost('172.20.1.1')).toBe(true)
+    expect(isPrivateHost('172.32.0.1')).toBe(false)
+    expect(isPrivateHost('100.64.0.1')).toBe(true)
+    expect(isPrivateHost('8.8.8.8')).toBe(false)
+    expect(isPrivateHost('::ffff:192.168.1.1')).toBe(true)
+    expect(isPrivateHost('::ffff:7f00:1')).toBe(true)
+    expect(isPrivateHost('::ffff:808:808')).toBe(false)
+    expect(isPrivateHost('localhost.')).toBe(true)
+    expect(isPrivateHost('fe80::1')).toBe(true)
+    expect(isPrivateHost('2606:4700::1111')).toBe(false)
+  })
+
+  it('远程图片域名解析结果必须是公网，并固定给本次请求', async () => {
+    const lookup = vi.spyOn(dns.promises, 'lookup')
+    try {
+      lookup.mockResolvedValue([{ address: '169.254.169.254', family: 4 }])
+      const blocked = await resolveAllowedImageUrl('https://cdn.example.com/x.png', { baseUrl: 'https://api.example.com/v1' })
+      expect(blocked.ok).toBe(false)
+      expect(blocked.error).toContain('内网')
+
+      lookup.mockClear()
+      lookup.mockResolvedValue([
+        { address: '2606:4700::1111', family: 6 },
+        { address: '93.184.216.34', family: 4 },
+      ])
+      const ok = await resolveAllowedImageUrl('https://cdn.example.com/x.png', { baseUrl: 'https://api.example.com/v1' })
+      expect(ok.ok).toBe(true)
+      const picked = await new Promise((resolve, reject) => {
+        ok.lookup('cdn.example.com', {}, (err, address, family) => (err ? reject(err) : resolve({ address, family })))
+      })
+      expect(picked).toEqual({ address: '93.184.216.34', family: 4 })
+
+      // 供应商同源地址不触发 DNS（本地 / 自建服务）
+      lookup.mockClear()
+      const same = await resolveAllowedImageUrl('https://cdn.example.com/x.png', { baseUrl: 'https://cdn.example.com/v1' })
+      expect(same.ok).toBe(true)
+      expect(lookup).not.toHaveBeenCalled()
+    } finally {
+      lookup.mockRestore()
+    }
+  })
+
+  it('sanitizeMessages 做角色白名单与体积限制，图片仅接受 data:image/', () => {
+    // preload 调用的是 createQuickApi() 实例，实例必须暴露同一能力
+    expect(typeof api.sanitizeMessages).toBe('function')
+    expect(api.sanitizeMessages([{ role: 'user', content: 'hi' }])).toEqual([{ role: 'user', content: 'hi' }])
+    expect(sanitizeMessages('x')).toBe(null)
+    expect(sanitizeMessages([{ role: 'tool', content: 'hi' }, { role: 'assistant', content: [{ type: 'text', text: 'ok' }] }]))
+      .toEqual([{ role: 'user', content: 'hi' }, { role: 'assistant', content: [{ type: 'text', text: 'ok' }] }])
+    expect(sanitizeMessages([{ role: 'user', content: 'x'.repeat(200001) }])).toBe(null)
+    const img = sanitizeMessages([{
+      role: 'user',
+      content: [
+        { type: 'image_url', image_url: { url: 'https://evil.example/x.png' } },
+        { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } },
+        { type: 'other' },
+      ],
+    }])
+    expect(img[0].content).toEqual([{ type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }])
+    expect(sanitizeMessages(Array.from({ length: 150 }, (_, i) => ({ role: 'user', content: String(i) })))).toHaveLength(100)
   })
 })
