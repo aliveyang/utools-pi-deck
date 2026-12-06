@@ -416,7 +416,6 @@ defineExpose({ openGroupById, clearEditing, isDirty })
 </template>
 
 <style scoped>
-.pane { display: flex; flex-direction: column; gap: 9px; }
 .g-row {
   display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 12px;
   width: 100%; text-align: left; padding: 9px 2px; border-bottom: 1px solid var(--line);
@@ -428,7 +427,6 @@ defineExpose({ openGroupById, clearEditing, isDirty })
   font-size: 10.5px; color: var(--ink-3); white-space: nowrap; overflow: hidden;
   text-overflow: ellipsis; max-width: 150px; flex: none;
 }
-.sum-i + .sum-i { padding-left: 8px; border-left: 1px solid var(--line); }
 .g-chev { color: var(--ink-3); }
 .add-row {
   display: flex; align-items: center; justify-content: center; gap: 5px;
@@ -516,8 +514,6 @@ defineExpose({ openGroupById, clearEditing, isDirty })
   margin: 2px -18px -16px; padding: 10px 18px;
   background: var(--paper); border-top: 1px solid var(--line);
 }
-.danger-link { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; color: var(--ink-3); padding: 3px 4px; border-radius: 4px; }
-.danger-link:hover { color: var(--danger); background: var(--danger-soft); }
 
 @media (max-width: 560px) {
   .form-grid { grid-template-columns: 1fr; }

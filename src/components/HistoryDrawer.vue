@@ -144,8 +144,6 @@ function isFocusedSession(s) {
 .h-row:focus-visible { box-shadow: inset 0 0 0 1px var(--accent); }
 .h-title { flex: 1; min-width: 0; display: flex; align-items: center; gap: 4px; overflow: hidden; }
 .h-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.run-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--accent); flex: none; animation: run-pulse 1.1s ease-in-out infinite; }
-@keyframes run-pulse { 0%, 100% { opacity: .35 } 50% { opacity: 1 } }
 .h-rename {
   flex: 1; min-width: 0; font-size: 12.5px; color: var(--ink); background: var(--surface-2);
   border: 1px solid var(--accent); border-radius: 4px; padding: 2px 5px; outline: 0;

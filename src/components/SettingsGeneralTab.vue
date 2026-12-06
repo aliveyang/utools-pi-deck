@@ -115,7 +115,6 @@ const usageRoot = computed(() => (usage.value && usage.value.root) || '')
 </template>
 
 <style scoped>
-.pane { display: flex; flex-direction: column; gap: 9px; }
 .engine-row { display: flex; gap: 8px; }
 .layout-opt {
   flex: 1; text-align: left; padding: 8px 9px; border-radius: var(--r-sm); background: var(--surface);

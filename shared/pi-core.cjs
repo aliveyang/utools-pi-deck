@@ -798,49 +798,7 @@ function parseModelsOutput(stdout) {
   return models
 }
 
-// ---------- 工作区文件列表 ----------
-function listFiles(cwd, query) {
-  const root = effectiveCwd(cwd)
-  let realRoot = root
-  try { realRoot = fs.realpathSync(root) } catch (_) {}
-  const out = []
-  const q = (query || '').toLowerCase()
-  const skip = new Set(['node_modules', '.git', 'dist', 'build', '.cache', '.venv', '__pycache__'])
-  const visited = new Set()
-  function walk(dir, depth, prefix) {
-    if (depth > 3 || out.length >= 200) return
-    let real = dir
-    try { real = fs.realpathSync(dir) } catch (_) { return }
-    if (!isPathWithinRoot(real, realRoot)) return
-    if (visited.has(real)) return
-    visited.add(real)
-    let entries
-    try { entries = fs.readdirSync(dir, { withFileTypes: true }) } catch (_) { return }
-    for (const e of entries) {
-      if (out.length >= 200) return
-      if (e.name.startsWith('.') || skip.has(e.name)) continue
-      const rel = prefix ? `${prefix}/${e.name}` : e.name
-      const full = path.join(dir, e.name)
-      let isDir = e.isDirectory()
-      if (e.isSymbolicLink()) {
-        try {
-          const realTarget = fs.realpathSync(full)
-          if (!isPathWithinRoot(realTarget, realRoot)) continue
-          isDir = fs.statSync(realTarget).isDirectory()
-        } catch (_) { continue }
-      }
-      if (q && !rel.toLowerCase().includes(q)) {
-        if (isDir) walk(full, depth + 1, rel)
-        continue
-      }
-      if (isDir) { out.push({ path: rel, dir: true }); walk(full, depth + 1, rel) }
-      else out.push({ path: rel, dir: false })
-    }
-  }
-  walk(root, 0, '')
-  return out
-}
-
+// ---------- 工作区文件列表（异步） ----------
 async function listFilesAsync(cwd, query) {
   const root = await effectiveCwdAsync(cwd)
   let realRoot = root
@@ -1189,73 +1147,6 @@ const ENV_CONFIG_FILES = [
   ['mcp.json', 'MCP 服务'],
   ['AGENTS.md', '全局指令'],
 ]
-function getEnv(deps) {
-  const probeNode = (deps && deps.findNode) || findNode
-  const probePi = (deps && deps.findPiCli) || findPiCli
-  const env = {
-    ok: false, errorCode: '', error: '',
-    nodePath: '', nodeVersion: '', piPath: '', piVersion: '',
-    agentDir: agentDir(),
-    configs: [], defaultModel: '', defaultProvider: '', defaultThinking: '',
-  }
-  let nodeErr = null
-  let piErr = null
-  try {
-    env.nodePath = probeNode()
-    if (!deps && _nodeCache === env.nodePath && _nodeVersionCache) {
-      env.nodeVersion = _nodeVersionCache
-    } else {
-      try {
-        const v = execFileSync(env.nodePath, ['--version'], { encoding: 'utf8', windowsHide: true, timeout: 5000 }).trim()
-        env.nodeVersion = v
-      } catch (_) {}
-    }
-  } catch (e) {
-    nodeErr = e
-  }
-  try {
-    env.piPath = probePi()
-    try {
-      // cli 位于 .../pi-coding-agent/dist/bundle/cli.js → 向上找 package.json
-      let d = path.dirname(env.piPath)
-      for (let i = 0; i < 5; i++) {
-        const pkg = path.join(d, 'package.json')
-        if (fs.existsSync(pkg)) {
-          const p = readJsonSafe(pkg)
-          if (p && p.version) { env.piVersion = p.version; break }
-        }
-        const parent = path.dirname(d)
-        if (parent === d) break
-        d = parent
-      }
-    } catch (_) {}
-  } catch (e) {
-    piErr = e
-  }
-  if (!nodeErr && !piErr) {
-    env.ok = true
-  } else {
-    const firstErr = nodeErr || piErr
-    env.errorCode = firstErr.code || ''
-    env.error = String(firstErr.message || firstErr)
-  }
-  // 配置文件状态（不含密钥内容）
-  for (const [name, label] of ENV_CONFIG_FILES) {
-    const f = path.join(env.agentDir, name)
-    let exists = false, size = 0
-    try { const st = fs.statSync(f); exists = st.isFile(); size = st.size } catch (_) {}
-    env.configs.push({ name, label, path: f, exists, size })
-  }
-  // 默认模型/思考（读 settings.json，非机密）
-  const settings = readJsonSafe(path.join(env.agentDir, 'settings.json'))
-  if (settings) {
-    env.defaultModel = settings.defaultModel || ''
-    env.defaultProvider = settings.defaultProvider || ''
-    env.defaultThinking = settings.defaultThinkingLevel || ''
-  }
-  return env
-}
-
 async function getEnvAsync(deps) {
   const probeNode = (deps && deps.findNodeAsync) || findNodeAsync
   const probePi = (deps && deps.findPiCliAsync) || findPiCliAsync
@@ -1362,6 +1253,6 @@ module.exports = {
   resolvePi, resolvePiAsync, resetPiCache, setPathOverrides, seedResolvedPaths,
   isNodeExecutableName, validateNodeExecutable, validateNodeExecutableAsync, validatePiCliPath, validatePiCliPathAsync,
   makeLineBuffer, pushChunk, makeTextStream, validateCwd, effectiveCwd, resolveCwd,
-  listSkills, listSkillsAsync, filterAllowedSkillPaths, listTemplates, skillRoots, parseModelsOutput, listFiles, listFilesAsync, buildArgs, buildPermArgs, normalizeTool, subagentToolsFor, permFlags, applyLeanSystemPrompt, safeSystemPrompt, detectContextFiles, LEAN_SYSTEM_PROMPT, getDefaults, hasPiSession, deletePiSession, deletePiSessions, getEnv, getEnvAsync, mapPiEvent, agentDir,
+  listSkills, listSkillsAsync, filterAllowedSkillPaths, listTemplates, skillRoots, parseModelsOutput, listFilesAsync, buildArgs, buildPermArgs, normalizeTool, subagentToolsFor, permFlags, applyLeanSystemPrompt, safeSystemPrompt, detectContextFiles, LEAN_SYSTEM_PROMPT, getDefaults, hasPiSession, deletePiSession, deletePiSessions, getEnvAsync, mapPiEvent, agentDir,
   os, path, fs,
 }

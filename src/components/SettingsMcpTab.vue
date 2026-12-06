@@ -276,7 +276,6 @@ defineExpose({ isDirty })
 .mcp-head { display: flex; align-items: baseline; gap: 8px; }
 .mcp-title { font-size: 12.5px; font-weight: 500; color: var(--ink); }
 .mcp-sub { font-size: 10.5px; color: var(--ink-3); }
-.spacer { flex: 1; }
 .mcp-row { display: flex; align-items: center; gap: 8px; border: 1px solid var(--line); border-radius: 7px; padding: 6px 9px; font-size: 11.5px; }
 .mcp-name { color: var(--ink); font-weight: 500; }
 .mcp-badge { font-size: 10px; color: var(--ink-3); border: 1px solid var(--line-2); border-radius: 4px; padding: 1px 4px; }
@@ -298,6 +297,4 @@ defineExpose({ isDirty })
 .mcp-form-row .mcp-check { flex-direction: row; align-items: center; gap: 6px; padding-top: 16px; }
 .mcp-form-row .mcp-check input { width: auto; }
 .mcp-form-actions { display: flex; justify-content: flex-end; gap: 6px; }
-.accent-btn { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
-.accent-btn:hover { background: var(--accent-strong); }
 </style>

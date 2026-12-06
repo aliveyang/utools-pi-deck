@@ -51,8 +51,6 @@ const emit = defineEmits(['selectGroup', 'newChat', 'openHistory', 'exportCurren
 .rail-tabs { display: flex; align-items: stretch; gap: 1px; overflow-x: auto; scrollbar-width: none; }
 .rail-tabs::-webkit-scrollbar { display: none; }
 .tab { display: inline-flex; align-items: center; gap: 5px; }
-.run-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--accent); flex: none; animation: run-pulse 1.1s ease-in-out infinite; }
-@keyframes run-pulse { 0%, 100% { opacity: .35 } 50% { opacity: 1 } }
 .rail-actions { display: flex; align-items: center; gap: 1px; margin-left: auto; }
 .rail-btn {
   height: 26px; padding: 0 7px; border-radius: var(--r-sm); display: inline-flex; align-items: center; gap: 5px;

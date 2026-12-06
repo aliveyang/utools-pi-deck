@@ -47,7 +47,5 @@ onUnmounted(() => { if (typeof window !== 'undefined') window.removeEventListene
 .confirm-msg { margin: 0 0 8px; font-size: 11.5px; line-height: 1.6; color: var(--ink-2); }
 .confirm-detail { margin: 0 0 10px; padding: 8px 10px; background: var(--surface); border-radius: 6px; font-size: 10.5px; line-height: 1.6; color: var(--ink-3); word-break: break-all; }
 .confirm-actions { display: flex; justify-content: flex-end; gap: 6px; }
-.accent-btn { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
-.accent-btn:hover { background: var(--accent-strong); }
 .danger-btn { background: var(--danger); color: var(--paper); border-color: var(--danger); }
 </style>

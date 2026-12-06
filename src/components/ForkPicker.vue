@@ -39,7 +39,6 @@ const emit = defineEmits(['close', 'pick'])
 .fork-box { width: min(520px, 92vw); max-height: 70vh; background: var(--paper); border: 1px solid var(--line); border-radius: 10px; display: flex; flex-direction: column; overflow: hidden; }
 .fork-head { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--line); }
 .fork-head strong { font-size: 12.5px; font-weight: 500; }
-.spacer { flex: 1; }
 .fork-list { overflow-y: auto; padding: 6px; }
 .fork-row {
   width: 100%; display: flex; gap: 8px; text-align: left; padding: 7px 9px; border-radius: 6px;

@@ -74,7 +74,13 @@ function copyCore() {
 export default defineConfig({
   plugins: [vue(), piDevApi(), copyCore()],
   base: './',
+  define: {
+    __VUE_OPTIONS_API__: false,
+    __VUE_PROD_DEVTOOLS__: false,
+    __VUE_PROD_HYDRATION_MISMATCH_DETAILS__: false,
+  },
   build: {
+    target: 'chrome132',
     modulePreload: false,   // 避免 polyfill 内联的 <script> 字符串破坏内联
     cssCodeSplit: false,
     assetsInlineLimit: 8192,

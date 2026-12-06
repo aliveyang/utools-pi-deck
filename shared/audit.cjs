@@ -254,24 +254,6 @@ function createAudit(options) {
     }
   }
 
-  function readTailLines(file) {
-    try {
-      const st = fs.statSync(file)
-      const start = Math.max(0, st.size - TAIL_READ_BYTES)
-      const fd = fs.openSync(file, 'r')
-      try {
-        const buf = Buffer.alloc(st.size - start)
-        const bytesRead = fs.readSync(fd, buf, 0, buf.length, start)
-        let text = buf.subarray(0, bytesRead).toString('utf8')
-        if (start > 0) {
-          const nl = text.indexOf('\n')
-          text = nl >= 0 ? text.slice(nl + 1) : ''
-        }
-        return text.split(/\r?\n/).filter(Boolean)
-      } finally { fs.closeSync(fd) }
-    } catch (_) { return [] }
-  }
-
   async function readTailLinesAsync(file) {
     try {
       const st = await fsp.stat(file)
@@ -307,23 +289,6 @@ function createAudit(options) {
     return lines.join('\n')
   }
 
-  function tail(limit) {
-    const max = Math.max(1, Math.min(5000, limit || 200))
-    const files = listFiles().reverse()
-    const out = []
-    for (const f of files) {
-      const lines = readTailLines(path.join(root, f))
-      for (let i = lines.length - 1; i >= 0 && out.length < max; i--) {
-        try {
-          const rec = JSON.parse(lines[i])
-          if (rec && typeof rec === 'object') out.push({ ...rec, summary: describe(rec) })
-        } catch (_) {}
-      }
-      if (out.length >= max) break
-    }
-    return out
-  }
-
   async function tailAsync(limit) {
     const max = Math.max(1, Math.min(5000, limit || 200))
     const files = (await listFilesAsync()).reverse()
@@ -339,13 +304,6 @@ function createAudit(options) {
       if (out.length >= max) break
     }
     return out
-  }
-
-  function exportMd(days) {
-    const span = Math.max(1, Math.min(365, days || retentionDays))
-    const since = now() - span * 86400000
-    const rows = tail(5000).filter(r => (r.ts || 0) >= since)
-    return formatExportRows(rows, span)
   }
 
   async function exportMdAsync(days) {
@@ -365,7 +323,7 @@ function createAudit(options) {
 
   function setNow(fn) { now = fn || Date.now }
 
-  return { record, tail, tailAsync, exportMd, exportMdAsync, clear, dir: () => root, cleanup, setNow }
+  return { record, tailAsync, exportMdAsync, clear, dir: () => root, cleanup, setNow }
 }
 
 function esc(v) { return String(v == null ? '' : v).replace(/\|/g, '\\|').replace(/\n/g, ' ') }

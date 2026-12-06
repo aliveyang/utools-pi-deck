@@ -194,7 +194,6 @@ function fmtTokens(n) {
 @keyframes wd-in { from { transform: translateX(12px); opacity: 0 } to { transform: none; opacity: 1 } }
 .wd-head { display: flex; align-items: center; gap: 8px; padding: 9px 10px 9px 12px; border-bottom: 1px solid var(--line); }
 .wd-head strong { font-size: 12.5px; font-weight: 500; }
-.spacer { flex: 1; }
 .wd-tabs { display: flex; gap: 2px; padding: 5px 8px 0; border-bottom: 1px solid var(--line); }
 .wd-tab {
   font-size: 11px; color: var(--ink-3); padding: 5px 8px; border-radius: 5px 5px 0 0; border-bottom: 2px solid transparent;

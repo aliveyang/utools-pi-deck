@@ -126,6 +126,4 @@ onMounted(load)
 .sk-empty { font-size: 11px; color: var(--ink-3); padding: 2px 4px; }
 .sk-error { font-size: 11px; color: var(--danger); background: var(--danger-soft); border-radius: 6px; padding: 6px 9px; }
 .sk-hint { font-size: 10.5px; color: var(--ink-3); }
-.accent-btn { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
-.accent-btn:hover { background: var(--accent-strong); }
 </style>

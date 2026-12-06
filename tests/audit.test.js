@@ -14,14 +14,14 @@ afterEach(() => {
 })
 
 describe('audit', () => {
-  it('写入后倒序读出，并附带人话摘要', () => {
+  it('写入后倒序读出，并附带人话摘要', async () => {
     let t = Date.UTC(2026, 10, 23, 1, 0, 0)
     const a = createAudit({ root, now: () => t })
     a.record({ type: 'tool', groupName: '智能体', tool: { name: 'bash', args: { command: 'ls' } } })
     t += 1000
     a.record({ type: 'run', groupName: '智能体', usage: { totalTokens: 10 } })
 
-    const rows = a.tail(10)
+    const rows = await a.tailAsync(10)
     expect(rows).toHaveLength(2)
     expect(rows[0].type).toBe('run')
     expect(rows[1].summary).toContain('执行命令')
@@ -44,19 +44,19 @@ describe('audit', () => {
     expect(redactString('正常文本 abc')).toBe('正常文本 abc')
   })
 
-  it('截断超长字段', () => {
+  it('截断超长字段', async () => {
     const a = createAudit({ root, now: () => Date.UTC(2026, 10, 23) })
     a.record({ type: 'tool', tool: { name: 'bash', args: 'x'.repeat(5000) } })
-    const rows = a.tail(1)
+    const rows = await a.tailAsync(1)
     expect(rows[0].tool.args.length).toBeLessThan(1000)
     expect(rows[0].tool.args).toContain('已截断')
   })
 
-  it('超过单片上限时自动分片，仍能按顺序读回', () => {
+  it('超过单片上限时自动分片，仍能按顺序读回', async () => {
     const a = createAudit({ root, maxFileBytes: 200, now: () => Date.UTC(2026, 10, 23) })
     for (let i = 0; i < 10; i++) a.record({ type: 'run', groupName: 'g' + i })
     expect(fs.readdirSync(root).length).toBeGreaterThan(1)
-    const rows = a.tail(20)
+    const rows = await a.tailAsync(20)
     expect(rows).toHaveLength(10)
     expect(rows[0].groupName).toBe('g9')
   })
@@ -70,26 +70,26 @@ describe('audit', () => {
     expect(fs.readdirSync(root)).toHaveLength(1)
   })
 
-  it('clear 返回删除结果并清空记录文件', () => {
+  it('clear 返回删除结果并清空记录文件', async () => {
     const a = createAudit({ root, now: () => Date.UTC(2026, 10, 23) })
     a.record({ type: 'run' })
     a.record({ type: 'tool', tool: { name: 'edit', args: 'a.txt' } })
     const r = a.clear()
     expect(r.removed).toBeGreaterThan(0)
     expect(fs.readdirSync(root)).toHaveLength(0)
-    expect(a.tail(10)).toHaveLength(0)
+    expect(await a.tailAsync(10)).toHaveLength(0)
   })
 
-  it('导出 Markdown 含表头与摘要', () => {
+  it('导出 Markdown 含表头与摘要', async () => {
     const a = createAudit({ root, now: () => Date.UTC(2026, 10, 23, 8, 30) })
     a.record({ type: 'tool', groupName: '智能体', tool: { name: 'write', args: 'a.txt' } })
-    const md = a.exportMd(30)
+    const md = await a.exportMdAsync(30)
     expect(md).toContain('# PiDeck 操作记录')
     expect(md).toContain('| 时间 | 分组 | 类型 | 内容 |')
     expect(md).toContain('修改文件')
   })
 
-  it('工具入参只保留路径 / 命令 / 检索词，结果正文不落盘；其他字段的嵌套敏感键仍整体打码', () => {
+  it('工具入参只保留路径 / 命令 / 检索词，结果正文不落盘；其他字段的嵌套敏感键仍整体打码', async () => {
     const a = createAudit({ root, now: () => Date.UTC(2026, 10, 23, 9, 0) })
     a.record({
       type: 'tool',
@@ -103,7 +103,7 @@ describe('audit', () => {
     a.record({ type: 'tool', tool: { name: 'write', args: { path: 'src/a.txt', content: 'FILE BODY' }, result: 'ok' } })
     a.record({ type: 'tool', tool: { name: 'read', args: { path: '.env' }, result: 'FILE CONTENT', isError: false } })
     a.record({ type: 'tool', tool: { name: 'mcp__fs__write_file', args: { path: 'x', data: 'MCP ARG BODY' }, result: 'r' } })
-    const rows = a.tail(10)
+    const rows = await a.tailAsync(10)
     const [mcp, read, write, bash] = rows
     expect(bash.tool.args).toEqual({ command: 'ls -la' })
     expect(bash.tool.durationMs).toBe(12)
@@ -123,15 +123,15 @@ describe('audit', () => {
     expect(mcp.summary).toBe('调用 MCP 工具 mcp__fs__write_file')
 
     a.record({ type: 'tool', tool: { name: 'mcp__x__y', args: 'RAW ARG BODY' } })
-    expect(a.tail(1)[0].tool.args).toEqual({})
-    expect(JSON.stringify(a.tail(1)[0])).not.toContain('RAW ARG BODY')
+    expect((await a.tailAsync(1))[0].tool.args).toEqual({})
+    expect(JSON.stringify(await a.tailAsync(1))).not.toContain('RAW ARG BODY')
 
     // 通用脱敏对非工具字段仍然生效
     a.record({
       type: 'perm',
       detail: { authorization: { value: 'raw-nested-secret' }, secret: 123456, normal: 'safe-value', access_key: 'k'.repeat(8) },
     })
-    const perm = a.tail(1)[0]
+    const perm = (await a.tailAsync(1))[0]
     expect(perm.detail.authorization).toBe('***')
     expect(perm.detail.secret).toBe('***')
     expect(perm.detail.access_key).toBe('***')

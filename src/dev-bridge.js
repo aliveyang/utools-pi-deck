@@ -190,9 +190,7 @@ window.piBridge = {
   resetPiCache: () => { try { syncPost('/reset-cache') } catch (_) {} },
   installPiInTerminal: () => false,
   // dev 预览不读写真实 pi 配置与审计目录
-  auditTail: () => [],
   auditTailAsync: () => Promise.resolve([]),
-  auditExport: () => '',
   auditExportAsync: () => Promise.resolve(''),
   auditDir: () => '',
   auditClear: () => ({ removed: 0, failed: 0 }),
@@ -274,6 +272,5 @@ window.piBridge = {
       return Object.values(m)
     } catch (_) { return [] }
   },
-  gitRepo: () => false,
   gitSummary: () => Promise.resolve({ ok: false, notGit: true }),
 }

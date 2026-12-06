@@ -81,8 +81,8 @@ if (!core || !localStoreMod) {
     pickExecutable: () => ({ ok: false, error: 'pi-core 加载失败' }),
     clearExecutable: () => ({ ok: false, error: 'pi-core 加载失败' }),
     isWorkspaceApproved: () => false,
-    auditTail: () => [], auditTailAsync: () => Promise.resolve([]),
-    auditExport: () => '', auditExportAsync: () => Promise.resolve(''),
+    auditTailAsync: () => Promise.resolve([]),
+    auditExportAsync: () => Promise.resolve(''),
     auditDir: () => '', auditClear: () => ({ removed: 0, failed: 0 }),
     configState: () => ({ ok: false, error: 'pi-core 加载失败' }),
     configSave: () => ({ ok: false, error: 'pi-core 加载失败' }),
@@ -108,7 +108,6 @@ if (!core || !localStoreMod) {
     wbSave: () => false,
     wbRemove: () => null,
     wbClear: () => [],
-    gitRepo: () => false,
     gitSummary: () => Promise.resolve({ ok: false, notGit: true }),
   }
 } else {
@@ -1334,20 +1333,13 @@ function boot() {
       return r ? r.sessions : []
     },
     // Git 快照 / 本轮 diff（只读，不提供回滚；仅 Git 仓库）
-    gitRepo: cwd => {
-      const safe = resolveAllowedWorkspaceCwd(cwd)
-      if (!safe) return false
-      const g = getGitTools()
-      return !!(g && g.isRepo(safe))
-    },
     gitSummary: (cwd, snap) => {
       const safe = resolveAllowedWorkspaceCwd(cwd)
       if (!safe) return Promise.resolve({ ok: false, error: '工作目录尚未授权' })
       const g = getGitTools()
-      if (!g) return Promise.resolve({ ok: false, error: 'git 模块加载失败' })
-      const fn = g.summaryAsync || g.summary
+      if (!g || !g.summaryAsync) return Promise.resolve({ ok: false, error: 'git 模块加载失败' })
       return Promise.resolve()
-        .then(() => fn(safe, sanitizeSnapshot(snap)))
+        .then(() => g.summaryAsync(safe, sanitizeSnapshot(snap)))
         .catch(e => ({ ok: false, error: String((e && e.message) || e) }))
     },
     // RPC 引擎与配置（setConfig 仅接受引擎偏好，路径只能经 pickExecutable/clearExecutable 变更）
@@ -1389,10 +1381,8 @@ function boot() {
       return (eng && eng.getCachedDefaults) ? eng.getCachedDefaults(safeCwd, core.applyLeanSystemPrompt(safeFlags)) : null
     },
     // 操作审计：本地 JSONL，脱敏、按天分片（审计写入只在 Node 侧触发：runner / 审批 / 数据操作；渲染层仅可记录扩展开关）
-    auditTail: n => { const a = getAudit(); return a ? a.tail(n) : [] },
-    auditTailAsync: n => { const a = getAudit(); return (a && a.tailAsync) ? a.tailAsync(n) : Promise.resolve(a ? a.tail(n) : []) },
-    auditExport: days => { const a = getAudit(); return a ? a.exportMd(days) : '' },
-    auditExportAsync: days => { const a = getAudit(); return (a && a.exportMdAsync) ? a.exportMdAsync(days) : Promise.resolve(a ? a.exportMd(days) : '') },
+    auditTailAsync: n => { const a = getAudit(); return (a && a.tailAsync) ? a.tailAsync(n) : Promise.resolve([]) },
+    auditExportAsync: days => { const a = getAudit(); return (a && a.exportMdAsync) ? a.exportMdAsync(days) : Promise.resolve('') },
     auditDir: () => { const a = getAudit(); return a ? a.dir() : '' },
     auditClear: () => { const a = getAudit(); return a ? a.clear() : { removed: 0, failed: 0 } },
     // pi 配置：读写 settings.json / models.json（不回传密钥）

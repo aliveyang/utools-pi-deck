@@ -104,8 +104,6 @@ const { search, filteredSessions } = useSessionFilter(toRef(props, 'sessions'))
 .side-label.row { display: flex; align-items: center; justify-content: space-between; }
 .side-label-actions { display: inline-flex; align-items: center; gap: 1px; }
 .side-group { display: flex; align-items: center; gap: 6px; }
-.run-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--accent); flex: none; animation: run-pulse 1.1s ease-in-out infinite; }
-@keyframes run-pulse { 0%, 100% { opacity: .35 } 50% { opacity: 1 } }
 .side-group {
   position: relative; text-align: left; padding: 6px 10px; border-radius: var(--r-sm);
   font-size: 12px; color: var(--ink-2); transition: background .14s var(--ease), color .14s var(--ease);

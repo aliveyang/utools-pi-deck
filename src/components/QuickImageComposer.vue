@@ -101,7 +101,6 @@ function onKeydown(e) {
 .input::placeholder { color: var(--ink-3); }
 .img-bar { display: flex; align-items: center; gap: 8px; margin-top: 4px; }
 .img-meta { font-size: 10.5px; color: var(--ink-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 42%; }
-.spacer { flex: 1; }
 .img-select { font-size: 10.5px; color: var(--ink-3); display: inline-flex; align-items: center; gap: 4px; }
 .img-select select { font-size: 11px; color: var(--ink-2); background: var(--surface-2); border: 1px solid var(--line); border-radius: 5px; padding: 3px 4px; outline: 0; }
 .send-btn { width: 26px; height: 26px; border-radius: 7px; background: var(--accent); color: var(--on-accent); display: flex; align-items: center; justify-content: center; flex: none; }

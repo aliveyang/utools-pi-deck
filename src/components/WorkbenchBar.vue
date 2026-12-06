@@ -84,5 +84,4 @@ function fmtTokens(n) {
 .wb-btn.danger:hover { background: var(--danger); color: var(--paper); }
 .wb-queued { color: var(--warn-ink); }
 .wb-run { color: var(--accent); }
-.spacer { flex: 1; }
 </style>

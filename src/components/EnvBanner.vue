@@ -73,9 +73,7 @@ const emit = defineEmits(['toggleHelp', 'recheck', 'openLink', 'copyCmd', 'openP
 }
 .env-banner-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .env-banner-head strong { font-size: 11.5px; font-weight: 500; }
-.env-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; flex: none; }
 .env-dot.err { background: var(--danger); }
-.env-dot.warn { background: var(--warn-ink); }
 .env-config-btn { color: var(--accent); font-weight: 500; }
 .env-steps { margin-top: 10px; display: flex; flex-direction: column; gap: 8px; }
 .env-step { background: var(--paper); border: 1px solid var(--warn-line); border-radius: var(--r-sm); padding: 8px 10px; }

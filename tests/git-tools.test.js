@@ -28,23 +28,23 @@ afterEach(() => {
 })
 
 describe('git-tools', () => {
-  it('非 Git 目录返回 notGit 且不提供回滚', () => {
+  it('非 Git 目录返回 notGit 且不提供回滚', async () => {
     const plain = fs.mkdtempSync(path.join(os.tmpdir(), 'pideck-plain-'))
     try {
       expect(tools.isRepo(plain)).toBe(false)
       expect(tools.snapshot(plain).notGit).toBe(true)
-      expect(tools.summary(plain, null).notGit).toBe(true)
+      expect((await tools.summaryAsync(plain, null)).notGit).toBe(true)
     } finally {
       try { fs.rmSync(plain, { recursive: true, force: true }) } catch (_) {}
     }
   })
 
-  it('快照后修改文件：summary 给出增删行与 patch', () => {
+  it('快照后修改文件：summaryAsync 给出增删行与 patch', async () => {
     const snap = tools.snapshot(dir)
     expect(snap.ok).toBe(true)
     expect(snap.head).toMatch(/^[0-9a-f]{7,64}$/)
     fs.writeFileSync(path.join(dir, 'a.txt'), 'line1 changed\nline2\nline3\n')
-    const sum = tools.summary(dir, snap)
+    const sum = await tools.summaryAsync(dir, snap)
     expect(sum.ok).toBe(true)
     const f = sum.files.find(x => x.path === 'a.txt')
     expect(f).toBeTruthy()
@@ -54,7 +54,7 @@ describe('git-tools', () => {
     expect(f.patch).toContain('+line1 changed')
   })
 
-  it('只统计快照之后的变化，快照前已有的脏文件与未跟踪文件不重复计入', () => {
+  it('只统计快照之后的变化，快照前已有的脏文件与未跟踪文件不重复计入', async () => {
     fs.writeFileSync(path.join(dir, 'pre.txt'), 'pre1\n')
     run(['add', 'pre.txt'])
     run(['commit', '-m', 'pre'])
@@ -67,7 +67,7 @@ describe('git-tools', () => {
     fs.writeFileSync(path.join(dir, 'new.txt'), 'new line\n')
     fs.writeFileSync(path.join(dir, 'old-u.txt'), 'old\nchanged\n')
 
-    const sum = tools.summary(dir, snap)
+    const sum = await tools.summaryAsync(dir, snap)
     const paths = sum.files.map(f => f.path)
     expect(paths).not.toContain('pre.txt')
     expect(paths).toContain('a.txt')
@@ -80,7 +80,7 @@ describe('git-tools', () => {
     expect(sum.files.every(f => f.patch || f.binary)).toBe(true)
   })
 
-  it('无首个提交的仓库：快照后新建并暂存的文件也计入本轮并带 patch', () => {
+  it('无首个提交的仓库：快照后新建并暂存的文件也计入本轮并带 patch', async () => {
     const fresh = fs.mkdtempSync(path.join(os.tmpdir(), 'pideck-git-fresh-'))
     const gitFresh = args => execFileSync('git', args, { cwd: fresh, encoding: 'utf8', windowsHide: true })
     try {
@@ -95,7 +95,7 @@ describe('git-tools', () => {
 
       fs.writeFileSync(path.join(fresh, 'new.txt'), 'new line\n')
       gitFresh(['add', 'new.txt'])
-      const sum = tools.summary(fresh, snap)
+      const sum = await tools.summaryAsync(fresh, snap)
       const f = sum.files.find(x => x.path === 'new.txt')
       expect(f).toBeTruthy()
       expect(f.patch).toContain('+new line')
@@ -105,10 +105,10 @@ describe('git-tools', () => {
     }
   })
 
-  it('超过 256KB 的新增文件仍列入本轮变更并标记 tooLarge', () => {
+  it('超过 256KB 的新增文件仍列入本轮变更并标记 tooLarge', async () => {
     const snap = tools.snapshot(dir)
     fs.writeFileSync(path.join(dir, 'big.log'), 'x'.repeat(300 * 1024))
-    const sum = tools.summary(dir, snap)
+    const sum = await tools.summaryAsync(dir, snap)
     expect(sum.ok).toBe(true)
     const big = sum.files.find(f => f.path === 'big.log')
     expect(big).toMatchObject({ untracked: true, tooLarge: true })
@@ -122,14 +122,14 @@ describe('git-tools', () => {
     expect(snap.untracked['large.bin']).toMatch(/^s:\d+:\d+$/)
   })
 
-  it('中文 / 含空格文件名在快照与 summary 之间能被正确识别', () => {
+  it('中文 / 含空格文件名在快照与 summaryAsync 之间能被正确识别', async () => {
     const name = '中文 名称.txt'
     fs.writeFileSync(path.join(dir, name), 'x\n')
     const snap = tools.snapshot(dir)
     // 快照后未改动：不应算入本轮新增
-    expect(tools.summary(dir, snap).files.map(f => f.path)).not.toContain(name)
+    expect((await tools.summaryAsync(dir, snap)).files.map(f => f.path)).not.toContain(name)
     fs.writeFileSync(path.join(dir, name), 'x\ny\n')
     // 改动后应出现，且路径保持原始中文名
-    expect(tools.summary(dir, snap).files.map(f => f.path)).toContain(name)
+    expect((await tools.summaryAsync(dir, snap)).files.map(f => f.path)).toContain(name)
   })
 })

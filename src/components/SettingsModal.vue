@@ -302,5 +302,4 @@ defineExpose({ handleEsc, openTab })
 .subtab:hover { color: var(--ink-2); }
 .subtab.active { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
 .section-divider { height: 1px; background: var(--line); margin: 14px 0; }
-.spacer { flex: 1; }
 </style>

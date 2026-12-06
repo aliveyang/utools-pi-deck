@@ -250,40 +250,15 @@ function createGitTools(deps) {
     return (snap && (snap.stash || snap.head)) || ''
   }
 
-  function emptyTree(cwd) {
-    const r = run(cwd, ['hash-object', '-t', 'tree', '--stdin'], { input: '' })
-    return r.ok ? r.out.trim() : ''
-  }
-
   async function emptyTreeAsync(cwd) {
     const r = await runAsync(cwd, ['hash-object', '-t', 'tree', '--stdin'], { input: '' })
     return r.ok ? r.out.trim() : ''
-  }
-
-  function filePatch(cwd, base, rel, remaining) {
-    if (!base || remaining <= 0) return ''
-    const r = run(cwd, ['-c', 'core.quotePath=false', 'diff', '--no-color', '--unified=3', base, '--', `:(literal)${rel}`])
-    return r.ok ? clipPatch(r.out, remaining) : ''
   }
 
   async function filePatchAsync(cwd, base, rel, remaining) {
     if (!base || remaining <= 0) return ''
     const r = await runAsync(cwd, ['-c', 'core.quotePath=false', 'diff', '--no-color', '--unified=3', base, '--', `:(literal)${rel}`])
     return r.ok ? clipPatch(r.out, remaining) : ''
-  }
-
-  function untrackedPatch(cwd, rel, remaining) {
-    const empty = { patch: '', additions: 0, binary: false, tooLarge: false }
-    const abs = resolveWithin(cwd, rel)
-    if (!abs || remaining <= 0) return empty
-    try {
-      const st = fs.statSync(abs)
-      if (!st.isFile()) return empty
-      if (st.size > MAX_UNTRACKED_BYTES) return { ...empty, tooLarge: true }
-      return formatUntrackedContent(fs.readFileSync(abs, 'utf8'), remaining)
-    } catch (_) {
-      return empty
-    }
   }
 
   async function untrackedPatchAsync(cwd, rel, remaining) {
@@ -300,7 +275,7 @@ function createGitTools(deps) {
     }
   }
 
-  function assembleSummary(base, counts, diffMap, fallbackPatchFn) {
+  function assembleSummary(base, counts, diffMap) {
     const files = []
     let remaining = MAX_TOTAL_BYTES
     for (const [rel, c] of counts) {
@@ -308,12 +283,8 @@ function createGitTools(deps) {
     }
     for (const [rel, c] of counts) {
       let patch = c.patch
-      if (!patch && !c.binary && !c.untracked && remaining > 0) {
-        if (diffMap && diffMap.has(rel)) {
-          patch = clipPatch(diffMap.get(rel), remaining)
-        } else if (!diffMap) {
-          patch = fallbackPatchFn(rel, remaining)
-        }
+      if (!patch && !c.binary && !c.untracked && remaining > 0 && diffMap && diffMap.has(rel)) {
+        patch = clipPatch(diffMap.get(rel), remaining)
         remaining -= patch.length
       }
       files.push({
@@ -336,38 +307,6 @@ function createGitTools(deps) {
       additions: files.reduce((s, f) => s + f.additions, 0),
       deletions: files.reduce((s, f) => s + f.deletions, 0),
     }
-  }
-
-  function summary(cwd, snap) {
-    if (!isRepo(cwd)) return { ok: false, notGit: true }
-    const base = baseOf(snap)
-    const diffBase = base || emptyTree(cwd)
-    const num = run(cwd, diffBase
-      ? ['-c', 'core.quotePath=false', 'diff', '--numstat', diffBase, '--']
-      : ['-c', 'core.quotePath=false', 'diff', '--numstat', '--'])
-    const status = run(cwd, ['-c', 'core.quotePath=false', 'status', '--porcelain=v1', '--untracked-files=all'])
-    const counts = num.ok ? parseNumstat(num.out) : new Map()
-    const untrackedList = status.ok ? parsePorcelainUntracked(status.out).slice(0, MAX_SNAPSHOT_UNTRACKED) : []
-    const hashOf = untrackedHashes(cwd, untrackedList)
-    const snapUntracked = (snap && snap.untracked && typeof snap.untracked === 'object') ? snap.untracked : null
-    let remaining = MAX_TOTAL_BYTES
-    for (const rel of untrackedList) {
-      const h = hashOf.get(rel)
-      if (snapUntracked && h && snapUntracked[rel] === h) continue
-      const up = untrackedPatch(cwd, rel, remaining)
-      if (up.tooLarge) {
-        counts.set(rel, { additions: 0, deletions: 0, binary: false, untracked: true, tooLarge: true, patch: '' })
-        continue
-      }
-      counts.set(rel, { additions: up.additions, deletions: 0, binary: up.binary, untracked: true, patch: up.patch })
-      remaining -= up.patch.length
-    }
-    let diffMap = null
-    if (diffBase && counts.size > 0) {
-      const allDiff = run(cwd, ['-c', 'core.quotePath=false', 'diff', '--no-color', '--no-renames', '--unified=3', diffBase, '--'], { maxBuffer: 16 * 1024 * 1024 })
-      if (allDiff.ok) diffMap = splitUnifiedDiff(allDiff.out)
-    }
-    return assembleSummary(base, counts, diffMap, (rel, rem) => filePatch(cwd, diffBase, rel, rem))
   }
 
   async function summaryAsync(cwd, snap) {
@@ -401,7 +340,7 @@ function createGitTools(deps) {
       remaining -= up.patch.length
     }
     const diffMap = allDiff.ok ? splitUnifiedDiff(allDiff.out) : null
-    const res = assembleSummary(base, counts, diffMap, () => '')
+    const res = assembleSummary(base, counts, diffMap)
     if (!diffMap && diffBase) {
       let rem = Math.max(0, MAX_TOTAL_BYTES - res.files.reduce((s, f) => s + (f.patch ? f.patch.length : 0), 0))
       for (const f of res.files) {
@@ -414,7 +353,7 @@ function createGitTools(deps) {
     return res
   }
 
-  return { isRepo, snapshot, summary, summaryAsync, resolveWithin }
+  return { isRepo, snapshot, summaryAsync, resolveWithin }
 }
 
 const defaultTools = createGitTools()

@@ -52,7 +52,7 @@ const emit = defineEmits(['earlier', 'chip', 'copy', 'link', 'preview', 'regener
             <div class="step-main">
               <div class="step-head">安装 pi CLI 工具</div>
               <div v-if="onboardingState === 'need-pi'" class="step-actions">
-                <button class="mini-btn accent-btn" @click="emit('installPi')"><Icon name="terminal" :size="12" />终端一键安装</button>
+                <button class="mini-btn soft-accent-btn" @click="emit('installPi')"><Icon name="terminal" :size="12" />终端一键安装</button>
                 <button class="mini-btn" @click="emit('copy', PI_INSTALL_CMD)">复制命令</button>
                 <button class="mini-btn" @click="emit('openConfig')">手动指定路径</button>
                 <button class="mini-btn" @click="emit('recheckEnv')">重新检测</button>
@@ -66,7 +66,7 @@ const emit = defineEmits(['earlier', 'chip', 'copy', 'link', 'preview', 'regener
             <div class="step-main">
               <div class="step-head">选择一个模型并配置 API Key（支持 DeepSeek / 百炼 / Ollama 等）</div>
               <div class="step-actions">
-                <button class="mini-btn accent-btn" @click="emit('openConfig')">打开模型配置向导</button>
+                <button class="mini-btn soft-accent-btn" @click="emit('openConfig')">打开模型配置向导</button>
               </div>
             </div>
           </div>
@@ -283,7 +283,7 @@ const emit = defineEmits(['earlier', 'chip', 'copy', 'link', 'preview', 'regener
 .step-head { font-size: 12px; font-weight: 500; color: var(--ink); }
 .step-sub { font-size: 11px; color: var(--accent); }
 .step-actions { display: flex; flex-wrap: wrap; gap: 6px; }
-.accent-btn { background: var(--accent-soft); color: var(--accent); font-weight: 500; }
+.soft-accent-btn { background: var(--accent-soft); color: var(--accent); font-weight: 500; }
 
 @media (max-width: 720px) {
   .thread.v-classic { max-width: none; }

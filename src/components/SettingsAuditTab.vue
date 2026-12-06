@@ -15,7 +15,7 @@ async function loadAudit() {
     if (window.piBridge && typeof window.piBridge.auditTailAsync === 'function') {
       auditRows.value = (await window.piBridge.auditTailAsync(200)) || []
     } else {
-      auditRows.value = (window.piBridge && window.piBridge.auditTail) ? (window.piBridge.auditTail(200) || []) : []
+      auditRows.value = []
     }
   } catch (_) { auditRows.value = [] }
 }
@@ -59,7 +59,7 @@ async function exportAudit() {
   if (!window.piBridge) return
   const md = typeof window.piBridge.auditExportAsync === 'function'
     ? await window.piBridge.auditExportAsync(30)
-    : (window.piBridge.auditExport ? window.piBridge.auditExport(30) : '')
+    : ''
   const r = window.piBridge.saveTextFile && window.piBridge.saveTextFile('PiDeck-操作记录.md', md)
   if (r && r.ok) emit('notify', '已导出：' + r.path)
   else if (r && r.canceled) return
@@ -113,7 +113,6 @@ onMounted(loadAudit)
 </template>
 
 <style scoped>
-.pane { display: flex; flex-direction: column; gap: 9px; }
 .audit-summary { display: flex; align-items: center; gap: 10px; font-size: 11px; color: var(--ink-3); }
 .audit-stat.risk { color: var(--danger); }
 .audit-filter { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: var(--ink-2); cursor: pointer; }

@@ -52,7 +52,6 @@ const result = computed(() => String(props.agent.result || ''))
 @keyframes sub-pulse { 0%,100% { opacity: 1 } 50% { opacity: .35 } }
 .sub-title { font-weight: 500; color: var(--ink); }
 .sub-status { font-size: 10px; color: var(--ink-3); }
-.spacer { flex: 1; }
 .sub-task { margin-top: 5px; font-size: 11px; color: var(--ink-2); line-height: 1.5; word-break: break-word; }
 .sub-result {
   margin: 6px 0 0; padding: 6px 8px; max-height: 220px; overflow: auto;

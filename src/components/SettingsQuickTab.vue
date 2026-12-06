@@ -448,8 +448,6 @@ defineExpose({ clearEditing, openGroupById, isDirty })
 .form-row .check { flex-direction: row; align-items: center; gap: 6px; padding-top: 16px; }
 .form-row .check input { width: auto; }
 .form-actions { display: flex; justify-content: flex-end; gap: 6px; }
-.accent-btn { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
-.accent-btn:hover { background: var(--accent-strong); }
 
 .grp-row {
   display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 12px;
@@ -462,7 +460,6 @@ defineExpose({ clearEditing, openGroupById, isDirty })
   font-size: 10.5px; color: var(--ink-3); white-space: nowrap; overflow: hidden;
   text-overflow: ellipsis; max-width: 150px; flex: none;
 }
-.sum-i + .sum-i { padding-left: 8px; border-left: 1px solid var(--line); }
 .grp-chev { color: var(--ink-3); }
 .add-row {
   display: flex; align-items: center; justify-content: center; gap: 5px;
@@ -487,8 +484,6 @@ defineExpose({ clearEditing, openGroupById, isDirty })
   margin: 2px -18px -16px; padding: 10px 18px;
   background: var(--paper); border-top: 1px solid var(--line);
 }
-.danger-link { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; color: var(--ink-3); padding: 3px 4px; border-radius: 4px; }
-.danger-link:hover { color: var(--danger); background: var(--danger-soft); }
 
 @media (max-width: 560px) {
   .prov-row { flex-wrap: wrap; }

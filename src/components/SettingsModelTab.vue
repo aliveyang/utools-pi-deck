@@ -418,15 +418,12 @@ defineExpose({ isDirty })
 </template>
 
 <style scoped>
-.pane { display: flex; flex-direction: column; gap: 9px; }
 .cfg-status {
   display: flex; align-items: center; gap: 8px; padding: 8px 10px;
   background: var(--surface); border-radius: var(--r-sm);
 }
 .cfg-status-text { display: flex; flex-direction: column; gap: 1px; }
 .cfg-status-text strong { font-size: 12px; font-weight: 500; }
-.env-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; flex: none; }
-.env-dot.warn { background: var(--warn-ink); }
 .env-dot.ok { background: var(--accent); }
 .form-chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .form-chips .choice { flex: 0 1 auto; padding: 0 10px; }

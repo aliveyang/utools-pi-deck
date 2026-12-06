@@ -117,7 +117,7 @@ describe('parseModelsOutput 与 listFiles 符号链接', () => {
     ])
   })
 
-  it('listFiles 正确处理普通文件及安全跳过循环/坏符号链接', () => {
+  it('listFilesAsync 正确处理普通文件及安全跳过循环/坏符号链接', async () => {
     const ws = mkdtempSync(join(fixtureDir, 'ws-'))
     writeFileSync(join(ws, 'a.txt'), 'hi')
     const sub = join(ws, 'sub')
@@ -125,7 +125,7 @@ describe('parseModelsOutput 与 listFiles 符号链接', () => {
     writeFileSync(join(sub, 'b.txt'), 'world')
     try { symlinkSync(join(ws, 'a.txt'), join(ws, 'link-file.txt')) } catch (_) {}
     try { symlinkSync(ws, join(sub, 'loop-dir')) } catch (_) {}
-    const items = core.listFiles(ws, '')
+    const items = await core.listFilesAsync(ws, '')
     expect(items.find(x => x.path === 'a.txt')).toEqual({ path: 'a.txt', dir: false })
     const lf = items.find(x => x.path === 'link-file.txt')
     if (lf) expect(lf.dir).toBe(false)
@@ -156,10 +156,10 @@ describe('normalizeTool 规范化与路径覆盖', () => {
     expect(core.resolvePi()).toEqual({ node: process.execPath, cli: fakeCli })
   })
 
-  it('getEnv 独立探测 Node 与 pi CLI，缺失 pi 时仍保留 nodePath 与 nodeVersion', () => {
-    const env = core.getEnv({
-      findNode: () => process.execPath,
-      findPiCli: () => {
+  it('getEnvAsync 独立探测 Node 与 pi CLI，缺失 pi 时仍保留 nodePath 与 nodeVersion', async () => {
+    const env = await core.getEnvAsync({
+      findNodeAsync: async () => process.execPath,
+      findPiCliAsync: async () => {
         const err = new Error('未找到 pi CLI')
         err.code = 'PI_MISSING'
         throw err
@@ -355,12 +355,11 @@ describe('异步路径解析、环境诊断、技能与文件扫描', () => {
     }
   })
 
-  it('getEnvAsync 与 getEnv 字段保持一致', async () => {
-    const syncEnv = core.getEnv()
+  it('getEnvAsync 返回完整环境结构与配置文件列表', async () => {
     const asyncEnv = await core.getEnvAsync()
-    expect(asyncEnv.ok).toBe(syncEnv.ok)
-    expect(asyncEnv.agentDir).toBe(syncEnv.agentDir)
-    expect(asyncEnv.configs.map(c => c.name)).toEqual(syncEnv.configs.map(c => c.name))
+    expect(typeof asyncEnv.ok).toBe('boolean')
+    expect(asyncEnv.agentDir).toBe(core.agentDir())
+    expect(asyncEnv.configs.map(c => c.name)).toEqual(['settings.json', 'models.json', 'auth.json', 'mcp.json', 'AGENTS.md'])
   })
 
   it('listFilesAsync 异步扫描目录并支持查询过滤', async () => {
@@ -493,9 +492,7 @@ describe('validateNodeExecutable 与 validatePiCliPath 安全校验', () => {
       symOk = true
     } catch (_) {}
     if (symOk) {
-      const syncList = core.listFiles(ws)
       const asyncList = await core.listFilesAsync(ws)
-      expect(syncList.some(f => f.path.includes('secret.txt') || f.path.includes('out-dir'))).toBe(false)
       expect(asyncList.some(f => f.path.includes('secret.txt') || f.path.includes('out-dir'))).toBe(false)
     }
 
