@@ -319,6 +319,98 @@ describe('quick-api', () => {
     }
   })
 
+  it('代理 Fake-IP 识别：标准 198.18/15 与同池递增 Fake-IP 放行固定，真实内网与静态同 IP 仍被拒绝', async () => {
+    const lookup = vi.spyOn(dns.promises, 'lookup')
+    const base = { baseUrl: 'https://api.example.com/v1' }
+    const pick = res => new Promise((resolve, reject) => {
+      res.lookup('cdn.example.com', {}, (err, address, family) => (err ? reject(err) : resolve({ address, family })))
+    })
+    try {
+      // 1. 字面 IP 写法依然直接被 isAllowedImageUrl 拒绝
+      expect(isAllowedImageUrl('https://198.18.0.5/x.png', base)).toBe(false)
+      expect(isAllowedImageUrl('https://127.134.1.33/x.png', base)).toBe(false)
+
+      // 2. 标准 198.18.0.0/15 直接放行并固定给本次请求
+      lookup.mockResolvedValueOnce([{ address: '198.18.0.5', family: 4 }])
+      const benchOk = await resolveAllowedImageUrl('https://cdn.example.com/x.png', base)
+      expect(benchOk.ok).toBe(true)
+      expect(await pick(benchOk)).toEqual({ address: '198.18.0.5', family: 4 })
+      expect(lookup).toHaveBeenCalledTimes(1)
+
+      // 3. 自定义 IPv4 Fake-IP 池（如 127.134.1.x）两次随机 .example 探测同池互异，放行并固定
+      lookup.mockReset()
+      lookup
+        .mockResolvedValueOnce([{ address: '127.134.1.33', family: 4 }])
+        .mockResolvedValueOnce([{ address: '127.134.1.34', family: 4 }])
+        .mockResolvedValueOnce([{ address: '127.134.1.35', family: 4 }])
+      const customV4 = await resolveAllowedImageUrl('https://cdn.example.com/x.png', base)
+      expect(customV4.ok).toBe(true)
+      expect(await pick(customV4)).toEqual({ address: '127.134.1.33', family: 4 })
+      expect(lookup).toHaveBeenCalledTimes(3)
+      expect(lookup.mock.calls[1][0]).toMatch(/^pideck-fakeip-[0-9a-f]{12}\.example$/)
+      expect(lookup.mock.calls[2][0]).toMatch(/^pideck-fakeip-[0-9a-f]{12}\.example$/)
+
+      // 4. 自定义 IPv6 ULA Fake-IP 池（如 fc00::/16）两次探测同池互异，放行并固定
+      lookup.mockReset()
+      lookup
+        .mockResolvedValueOnce([{ address: 'fc00::5', family: 6 }])
+        .mockResolvedValueOnce([{ address: 'fc00::6', family: 6 }])
+        .mockResolvedValueOnce([{ address: 'fc00::7', family: 6 }])
+      const customV6 = await resolveAllowedImageUrl('https://cdn.example.com/x.png', base)
+      expect(customV6.ok).toBe(true)
+      expect(await pick(customV6)).toEqual({ address: 'fc00::5', family: 6 })
+
+      // 5. 高危地址（127.0.0.1 / 169.254.169.254 / ::1）直接拒绝，且不发起探测查询
+      for (const highRisk of [
+        [{ address: '127.0.0.1', family: 4 }],
+        [{ address: '169.254.169.254', family: 4 }],
+        [{ address: '::1', family: 6 }],
+      ]) {
+        lookup.mockReset()
+        lookup.mockResolvedValueOnce(highRisk)
+        const r = await resolveAllowedImageUrl('https://cdn.example.com/x.png', base)
+        expect(r.ok).toBe(false)
+        expect(r.error).toContain('内网')
+        expect(lookup).toHaveBeenCalledTimes(1)
+      }
+
+      // 6. 探测域名返回 ENOTFOUND：拒绝
+      for (const targetAddr of ['127.134.1.33', '192.168.1.10']) {
+        lookup.mockReset()
+        const enotfound = Object.assign(new Error('ENOTFOUND'), { code: 'ENOTFOUND' })
+        lookup
+          .mockResolvedValueOnce([{ address: targetAddr, family: 4 }])
+          .mockRejectedValueOnce(enotfound)
+          .mockRejectedValueOnce(enotfound)
+        const r = await resolveAllowedImageUrl('https://cdn.example.com/x.png', base)
+        expect(r.ok).toBe(false)
+        expect(r.error).toContain('内网')
+      }
+
+      // 7. 池不匹配（目标为 192.168.1.10，探测返回 127.134.1.x）：拒绝
+      lookup.mockReset()
+      lookup
+        .mockResolvedValueOnce([{ address: '192.168.1.10', family: 4 }])
+        .mockResolvedValueOnce([{ address: '127.134.1.34', family: 4 }])
+        .mockResolvedValueOnce([{ address: '127.134.1.35', family: 4 }])
+      const mismatch = await resolveAllowedImageUrl('https://cdn.example.com/x.png', base)
+      expect(mismatch.ok).toBe(false)
+      expect(mismatch.error).toContain('内网')
+
+      // 8. 静态泛解析返回同一个内网 IP（如全返回 10.0.0.5）：拒绝
+      lookup.mockReset()
+      lookup
+        .mockResolvedValueOnce([{ address: '10.0.0.5', family: 4 }])
+        .mockResolvedValueOnce([{ address: '10.0.0.5', family: 4 }])
+        .mockResolvedValueOnce([{ address: '10.0.0.5', family: 4 }])
+      const staticSame = await resolveAllowedImageUrl('https://cdn.example.com/x.png', base)
+      expect(staticSame.ok).toBe(false)
+      expect(staticSame.error).toContain('内网')
+    } finally {
+      lookup.mockRestore()
+    }
+  })
+
   it('sanitizeMessages 做角色白名单与体积限制，图片仅接受 data:image/', () => {
     // preload 调用的是 createQuickApi() 实例，实例必须暴露同一能力
     expect(typeof api.sanitizeMessages).toBe('function')

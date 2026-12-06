@@ -4,6 +4,7 @@ const http = require('node:http')
 const https = require('node:https')
 const dns = require('node:dns')
 const net = require('node:net')
+const crypto = require('node:crypto')
 
 const MAX_JSON_BYTES = 2 * 1024 * 1024
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024
@@ -121,7 +122,70 @@ function makePinnedLookup(addresses) {
   }
 }
 
-// 公网域名的实际解析结果也必须是非内网地址；供应商同源地址不受 DNS 限制（本地 / 自建服务）
+// 识别 Clash / Mihomo / Sing-box 等透明代理的 RFC 2544 标准 Fake-IP 网段（198.18.0.0/15）
+function isBenchmarkFakeIp(address) {
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(String(address || '').trim())
+  if (!v4) return false
+  const a = +v4[1], b = +v4[2]
+  return a === 198 && (b === 18 || b === 19)
+}
+
+// 仅对可能用作 Fake-IP 池的私网/保留段返回子网池标识；回环主地址/链路本地/多播等高危地址返回 ''
+function fakeIpPoolKey(address) {
+  const addr = String(address || '').trim().toLowerCase()
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(addr)
+  if (v4) {
+    const a = +v4[1], b = +v4[2], c = +v4[3], d = +v4[4]
+    if (a === 198 && (b === 18 || b === 19)) return 'v4:198.18/15'
+    if (a === 127) return (b === 0 && c === 0 && d <= 1) ? '' : `v4:127.${b}/16`
+    if ((a === 100 && b >= 64 && b <= 127) || a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)) {
+      return `v4:${a}.${b}/16`
+    }
+    return ''
+  }
+  if (addr.includes(':') && !addr.includes('.') && /^f[cd][0-9a-f]{0,2}:/.test(addr)) {
+    const firstGroup = addr.split(':')[0]
+    return `v6:${firstGroup}/16`
+  }
+  return ''
+}
+
+async function lookupWithTimeout(host, timeoutMs = 2000) {
+  let timer = null
+  try {
+    const timeoutPromise = new Promise(resolve => {
+      timer = setTimeout(() => resolve([]), timeoutMs)
+      if (timer && typeof timer.unref === 'function') timer.unref()
+    })
+    const lookupPromise = dns.promises.lookup(host, { all: true, verbatim: true }).catch(() => [])
+    const res = await Promise.race([lookupPromise, timeoutPromise])
+    return Array.isArray(res) ? res : []
+  } catch (_) {
+    return []
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
+// 判定解析出的私网地址是否来自透明代理 Fake-IP（通过两个随机 .example 域名验证同池递增/互异分配）
+async function isFakeIpResolution(privateAddrs) {
+  if (!Array.isArray(privateAddrs) || !privateAddrs.length) return false
+  if (privateAddrs.every(a => isBenchmarkFakeIp(a.address))) return true
+  const needProbe = privateAddrs.filter(a => !isBenchmarkFakeIp(a.address))
+  if (needProbe.some(a => !fakeIpPoolKey(a.address))) return false
+  const probeA = `pideck-fakeip-${crypto.randomBytes(6).toString('hex')}.example`
+  const probeB = `pideck-fakeip-${crypto.randomBytes(6).toString('hex')}.example`
+  const [resA, resB] = await Promise.all([lookupWithTimeout(probeA), lookupWithTimeout(probeB)])
+  for (const t of needProbe) {
+    const pool = fakeIpPoolKey(t.address)
+    const matchA = resA.find(a => a.family === t.family && fakeIpPoolKey(a.address) === pool && a.address !== t.address)
+    const matchB = resB.find(a => a.family === t.family && fakeIpPoolKey(a.address) === pool && a.address !== t.address && (!matchA || a.address !== matchA.address))
+    if (!matchA || !matchB) return false
+  }
+  return true
+}
+
+// 公网域名的实际解析结果也必须是非内网地址（透明代理 Fake-IP 除外）；供应商同源地址不受 DNS 限制（本地 / 自建服务）
 async function resolveAllowedImageUrl(rawUrl, provider) {
   let u
   try { u = new URL(String(rawUrl || '')) } catch (_) { return { ok: false, error: '供应商返回的图片地址不合法' } }
@@ -137,7 +201,11 @@ async function resolveAllowedImageUrl(rawUrl, provider) {
   try { addrs = await dns.promises.lookup(host, { all: true, verbatim: true }) } catch (_) {
     return { ok: false, error: '图片域名解析失败，已拒绝下载' }
   }
-  if (!addrs.length || addrs.some(a => isPrivateHost(a.address))) {
+  if (!addrs.length) {
+    return { ok: false, error: '图片域名解析到内网地址，已拒绝下载' }
+  }
+  const privateAddrs = addrs.filter(a => isPrivateHost(a.address))
+  if (privateAddrs.length && !(await isFakeIpResolution(privateAddrs))) {
     return { ok: false, error: '图片域名解析到内网地址，已拒绝下载' }
   }
   // 优先 IPv4，减少仅支持 IPv6 网络环境的失败

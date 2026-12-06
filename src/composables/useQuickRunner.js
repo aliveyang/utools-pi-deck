@@ -178,15 +178,17 @@ export function useQuickRunner({
   async function runQuickImage(g, session, prompt) {
     if (runStates.has(session.id)) return
     errorMsg.value = ''
-    const assistant = { role: 'assistant', text: '', images: [], error: '', aborted: false, pending: true }
-    const state = newRunState(session, assistant)
-    state.phase = 'image'
-    runStates.set(session.id, state)
-    session.messages.push(assistant)
+    session.messages.push({ role: 'assistant', text: '', images: [], error: '', aborted: false, pending: true })
+    // 从响应式数组/Map 取回 Proxy 引用，避免绕过响应式更新及 runStates.get === state 恒为 false
+    const assistant = session.messages[session.messages.length - 1]
+    const requestId = 'img-' + session.id + '-' + Date.now().toString(36)
+    const rawState = newRunState(session, assistant)
+    rawState.phase = 'image'
+    rawState.imageRequestId = requestId
+    runStates.set(session.id, rawState)
+    const state = runStates.get(session.id) || rawState
     updateSession(session.id, { messages: session.messages })
     scrollChat()
-    const requestId = 'img-' + session.id + '-' + Date.now().toString(36)
-    state.imageRequestId = requestId
     let r
     try {
       r = await window.piBridge.quickImage({
