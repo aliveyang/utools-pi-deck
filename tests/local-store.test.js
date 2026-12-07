@@ -3,7 +3,7 @@ import { mkdtempSync, writeFileSync, mkdirSync, existsSync, rmSync, utimesSync, 
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 
-const { createLocalStore, isAllowedExternalUrl, isPathWithinRoot, resolveSafeOpenTarget, resolveWithinRoot, measureUsage } = await import('../shared/local-store.cjs')
+const { createLocalStore, isAllowedExternalUrl, isPathWithinRoot, resolveSafeOpenTarget, resolveWithinRoot, measureUsage, isAsarPath, materializeAsarFile } = await import('../shared/local-store.cjs')
 
 let tmpRoot
 let store
@@ -395,6 +395,80 @@ describe('measureUsage 存储用量统计', () => {
       expect(await measureUsage(null)).toMatchObject({ ok: true, total: 0, items: [] })
     } finally {
       try { rmSync(root, { recursive: true, force: true }) } catch (_) {}
+    }
+  })
+})
+
+describe('isAsarPath 与 materializeAsarFile', () => {
+  it('准确识别 Windows/POSIX 的 .asar 归档路径，不误判 .asar.unpacked 与普通目录', () => {
+    expect(isAsarPath('C:\\Users\\yang\\AppData\\Roaming\\uTools\\plugins\\c736.asar\\extensions\\pideck-approval.js')).toBe(true)
+    expect(isAsarPath('/opt/utools/plugins/demo.ASAR/extensions/pideck-approval.js')).toBe(true)
+    expect(isAsarPath('/opt/utools/plugins/demo.asar')).toBe(true)
+    expect(isAsarPath('C:\\plugins\\demo.asar.unpacked\\extensions\\a.js')).toBe(false)
+    expect(isAsarPath('D:\\code\\PiDeck\\public\\extensions\\pideck-approval.js')).toBe(false)
+    expect(isAsarPath('')).toBe(false)
+  })
+
+  it('普通路径直接透传；.asar 路径物化到目标目录并在内容更新时自动覆盖', () => {
+    const plain = join(tmpRoot, 'plain.js')
+    writeFileSync(plain, 'plain')
+    const destDir = join(tmpRoot, 'extract')
+    expect(materializeAsarFile(plain, destDir)).toBe(plain)
+
+    const asarExtDir = join(tmpRoot, 'c736.asar', 'extensions')
+    mkdirSync(asarExtDir, { recursive: true })
+    const src = join(asarExtDir, 'pideck-approval.js')
+    writeFileSync(src, 'export default function() { return 1 }')
+
+    const out1 = materializeAsarFile(src, destDir)
+    expect(out1).toBeTruthy()
+    expect(isAsarPath(out1)).toBe(false)
+    expect(readFileSync(out1, 'utf8')).toBe('export default function() { return 1 }')
+
+    // 内容变更后应更新目标文件
+    writeFileSync(src, 'export default function() { return 2 }')
+    const out2 = materializeAsarFile(src, destDir)
+    expect(out2).toBe(out1)
+    expect(readFileSync(out2, 'utf8')).toBe('export default function() { return 2 }')
+
+    // 支持直接传入缓存 Buffer
+    const out3 = materializeAsarFile(src, destDir, { content: Buffer.from('from-buf') })
+    expect(out3).toBe(out1)
+    expect(readFileSync(out3, 'utf8')).toBe('from-buf')
+
+    // 源文件不存在且未提供 Buffer 时返回空字符串（fail-closed）
+    expect(materializeAsarFile(join(asarExtDir, 'missing.js'), destDir)).toBe('')
+  })
+
+  it('目标目录或目标文件为符号链接时拒绝写入或自动清理覆盖', () => {
+    const asarExtDir = join(tmpRoot, 'app.asar', 'extensions')
+    mkdirSync(asarExtDir, { recursive: true })
+    const src = join(asarExtDir, 'pideck-approval.js')
+    writeFileSync(src, 'safe-code')
+
+    const outsideDir = join(tmpRoot, 'outside-dir')
+    const outsideFile = join(tmpRoot, 'outside.txt')
+    mkdirSync(outsideDir, { recursive: true })
+    writeFileSync(outsideFile, 'do-not-touch')
+
+    const linkDir = join(tmpRoot, 'link-dir')
+    let dirLinked = false
+    try { symlinkSync(outsideDir, linkDir, 'junction'); dirLinked = true } catch (_) {}
+    if (dirLinked) {
+      expect(materializeAsarFile(src, linkDir)).toBe('')
+      expect(existsSync(join(outsideDir, 'pideck-approval.js'))).toBe(false)
+    }
+
+    const realDir = join(tmpRoot, 'real-dir')
+    mkdirSync(realDir, { recursive: true })
+    const linkDest = join(realDir, 'pideck-approval.js')
+    let fileLinked = false
+    try { symlinkSync(outsideFile, linkDest); fileLinked = true } catch (_) {}
+    if (fileLinked) {
+      const res = materializeAsarFile(src, realDir)
+      expect(res).toBeTruthy()
+      expect(readFileSync(res, 'utf8')).toBe('safe-code')
+      expect(readFileSync(outsideFile, 'utf8')).toBe('do-not-touch')
     }
   })
 })

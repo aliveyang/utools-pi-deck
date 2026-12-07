@@ -228,6 +228,64 @@ async function measureUsage(entries, options) {
   return { ok: true, total, items, truncated: scanned >= maxFiles }
 }
 
+function isAsarPath(filePath) {
+  return /(?:^|[\\/])[^\\/]+\.asar(?:[\\/]|$)/i.test(String(filePath || ''))
+}
+
+function materializeAsarFile(srcPath, destDir, opts) {
+  const src = typeof srcPath === 'string' ? srcPath.trim() : ''
+  const dir = typeof destDir === 'string' ? destDir.trim() : ''
+  if (!src || !dir) return ''
+  if (!isAsarPath(src)) return src
+  const baseName = path.basename(src)
+  if (!baseName || baseName === '.' || baseName === '..' || /[\\/\0]/.test(baseName)) return ''
+  const options = opts || {}
+  let srcBuf
+  try {
+    srcBuf = Buffer.isBuffer(options.content) ? options.content : fs.readFileSync(src)
+  } catch (_) {
+    return ''
+  }
+  let realDestDir = ''
+  try {
+    if (fs.existsSync(dir) && fs.lstatSync(dir).isSymbolicLink()) return ''
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+    realDestDir = fs.realpathSync(dir)
+  } catch (_) {
+    return ''
+  }
+  const dest = path.join(realDestDir, baseName)
+  try {
+    const lst = fs.lstatSync(dest)
+    if (!lst.isSymbolicLink() && lst.isFile() && lst.size === srcBuf.length) {
+      if (fs.readFileSync(dest).equals(srcBuf)) return dest
+    }
+  } catch (_) {}
+  const tmp = `${dest}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 7)}`
+  try {
+    fs.writeFileSync(tmp, srcBuf, { mode: 0o600 })
+    try {
+      const lst = fs.lstatSync(dest)
+      if (lst.isSymbolicLink()) fs.unlinkSync(dest)
+    } catch (_) {}
+    try {
+      fs.renameSync(tmp, dest)
+    } catch (_) {
+      try {
+        if (fs.existsSync(dest) && fs.lstatSync(dest).isSymbolicLink()) return ''
+      } catch (_) {}
+      fs.writeFileSync(dest, srcBuf, { mode: 0o600 })
+    }
+    const finalStat = fs.lstatSync(dest)
+    if (finalStat.isSymbolicLink() || !finalStat.isFile()) return ''
+    return dest
+  } catch (_) {
+    return ''
+  } finally {
+    try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp) } catch (_) {}
+  }
+}
+
 function createLocalStore(options = {}) {
   const cacheDir = options.cacheDir || path.join(os.tmpdir(), 'pideck-cache')
   const cacheTtl = options.cacheTtl ?? DEFAULT_CACHE_TTL
@@ -609,4 +667,6 @@ module.exports = {
   originOf,
   keyKind,
   isValidProviderId,
+  isAsarPath,
+  materializeAsarFile,
 }

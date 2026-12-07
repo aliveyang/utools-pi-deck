@@ -9,7 +9,7 @@ import vm from 'node:vm'
 
 const require = createRequire(import.meta.url)
 
-function loadPreloadWithMocks({ dialogQueue = [], dbItems = {}, localRoot = '', tempRoot = '', enterActions = [], failCore = false, runnerRunSpy = null, execFileSpy = null, resolveExt = false, rpcEngineStub = null }) {
+function loadPreloadWithMocks({ dialogQueue = [], dbItems = {}, localRoot = '', tempRoot = '', enterActions = [], failCore = false, runnerRunSpy = null, execFileSpy = null, resolveExt = false, resolveCorePath = '', rpcEngineStub = null }) {
   const preloadPath = resolve('public/preload.js')
   const code = readFileSync(preloadPath, 'utf8')
   let enterHandler = null
@@ -59,8 +59,9 @@ function loadPreloadWithMocks({ dialogQueue = [], dbItems = {}, localRoot = '', 
       return require(id)
     },
   }
-  // 审批门扩展经 require.resolve('./shared/pi-core.cjs') 定位插件根目录：测试里解析到源码目录
-  if (resolveExt) sandbox.require.resolve = p => resolve(p.replace(/^\.\//, ''))
+  // 审批门扩展经 require.resolve('./shared/pi-core.cjs') 定位插件根目录：测试里解析到源码目录或自定义根目录
+  if (resolveCorePath) sandbox.require.resolve = () => resolveCorePath
+  else if (resolveExt) sandbox.require.resolve = p => resolve(p.replace(/^\.\//, ''))
   vm.runInNewContext(code, sandbox, { filename: preloadPath })
   if (enterHandler && Array.isArray(enterActions)) {
     for (const act of enterActions) enterHandler(act)
@@ -462,6 +463,57 @@ describe('preload.js 安全边界契约', () => {
     expect(norm[0]).toMatch(/public\/extensions\/pideck-approval\.js$/)
     expect(norm.some(p => /pideck-plan\.js$/.test(p))).toBe(true)
     expect(norm).toHaveLength(4)
+  })
+
+  it('插件位于 .asar 包内时将扩展脚本释放到 tempRoot/extensions 后再传给外部 pi 进程', async () => {
+    const ws = join(root, 'ws-asar')
+    const asarRoot = join(root, 'c736.asar')
+    mkdirSync(ws, { recursive: true })
+    mkdirSync(join(asarRoot, 'shared'), { recursive: true })
+    mkdirSync(join(asarRoot, 'extensions'), { recursive: true })
+    const fakeCore = join(asarRoot, 'shared', 'pi-core.cjs')
+    writeFileSync(fakeCore, '// stub')
+    for (const name of ['pideck-approval.js', 'pideck-plan.js', 'pideck-todo.js', 'pideck-subagent.js']) {
+      writeFileSync(join(asarRoot, 'extensions', name), readFileSync(resolve('public', 'extensions', name), 'utf8'))
+    }
+
+    let captured = null
+    const bridge = loadPreloadWithMocks({
+      localRoot,
+      tempRoot,
+      dialogQueue: [[ws]],
+      resolveCorePath: fakeCore,
+      runnerRunSpy: opts => { captured = opts; return { cancel: () => {}, mode: 'json' } },
+    })
+    bridge.pickFolder()
+    bridge.run({ cwd: ws, prompt: 'hi', tool: { list: ['read', 'bash'], ext: true } }, {})
+    expect(captured).toBeTruthy()
+    expect(captured.extensions).toHaveLength(4)
+    const normTempExt = join(realpathSync(tempRoot), 'extensions').replace(/\\/g, '/')
+    for (const extPath of captured.extensions) {
+      const norm = extPath.replace(/\\/g, '/')
+      expect(norm.includes('.asar')).toBe(false)
+      expect(norm.startsWith(normTempExt + '/')).toBe(true)
+      expect(existsSync(extPath)).toBe(true)
+    }
+    expect(readFileSync(captured.extensions[0], 'utf8'))
+      .toBe(readFileSync(resolve('public', 'extensions', 'pideck-approval.js'), 'utf8'))
+
+    // 当释放目标不可写（例如目标位置被文件占用而非目录）时，高风险运行应 fail-closed 拒绝
+    const badTempFile = join(root, 'not-a-dir')
+    writeFileSync(badTempFile, 'occupied')
+    let blockedCaptured = null
+    const blockedBridge = loadPreloadWithMocks({
+      localRoot,
+      tempRoot: badTempFile,
+      dialogQueue: [[ws]],
+      resolveCorePath: fakeCore,
+      runnerRunSpy: opts => { blockedCaptured = opts; return { cancel: () => {}, mode: 'json' } },
+    })
+    blockedBridge.pickFolder()
+    expect(() => blockedBridge.run({ cwd: ws, prompt: 'hi', tool: { list: ['bash'] } }, {})).toThrow('审批门扩展缺失')
+    expect(blockedCaptured).toBeNull()
+    expect(await blockedBridge.prewarmRpc(ws, { tool: { list: ['bash'] } })).toBe(false)
   })
 
   it('数据操作审计由 preload 按真实结果写入，且不暴露回滚接口', async () => {

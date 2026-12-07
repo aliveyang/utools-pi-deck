@@ -225,13 +225,26 @@ function boot() {
     } catch (_) {}
     return _pluginRootPath
   }
+  const _asarExtBufCache = new Map()
+  function getExtensionExtractDir() {
+    const { tempRoot } = getPluginRoots()
+    return tempRoot ? path.join(tempRoot, 'extensions') : path.join(os.tmpdir(), 'pideck-extensions')
+  }
   function extensionFile(name) {
     const root = getPluginRootPath()
     if (!root) return ''
     for (const dir of [path.join(root, 'extensions'), path.join(root, 'public', 'extensions')]) {
       try {
         const p = path.join(dir, name)
-        if (fs.existsSync(p)) return p
+        if (!fs.existsSync(p)) continue
+        if (!localStoreMod.isAsarPath(p)) return p
+        // uTools 生产包位于 .asar 归档内，外部 Node 子进程 pi 无法直接读取，需物化到本机临时目录
+        let buf = _asarExtBufCache.get(p)
+        if (!buf) {
+          buf = fs.readFileSync(p)
+          _asarExtBufCache.set(p, buf)
+        }
+        return localStoreMod.materializeAsarFile(p, getExtensionExtractDir(), { content: buf })
       } catch (_) {}
     }
     return ''
