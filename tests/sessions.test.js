@@ -3,6 +3,7 @@ import { write, remove } from '../src/storage.js'
 import {
   listSessions, getSession, createSession, updateSession, deleteSession,
   collectSessionImagePaths, titleFromText, exportMarkdown, fitSessionBudget, clearSessionsByMode, clearAllSessions,
+  branchTitle, splitTitleSuffix,
 } from '../src/sessions.js'
 
 const IDX_KEY = 'pideck.sessions.idx'
@@ -371,5 +372,29 @@ describe('v1.0.3 工作台会话迁移', () => {
     const list = listSessions({ mode: 'quick' })
     expect(list).toHaveLength(300)
     expect(JSON.parse(localStorage.getItem(IDX_KEY))).toHaveLength(300)
+  })
+})
+
+describe('分叉标题后缀', () => {
+  it('追加 4 位十六进制后缀并避免重复', () => {
+    const seen = new Set()
+    const a = branchTitle('修复登录', seen, () => 0.1)
+    seen.add(a)
+    expect(a).toMatch(/ · [0-9a-f]{4}$/)
+    const b = branchTitle('修复登录', seen, () => 0.1)
+    expect(b).not.toBe(a)
+    expect(b).toMatch(/ · [0-9a-f]{4}$/)
+  })
+
+  it('重复分叉时替换旧后缀而不是叠加', () => {
+    const t = branchTitle('修复登录 · abcd', new Set(), () => 0.5)
+    expect(t.startsWith('修复登录 · ')).toBe(true)
+    expect(t.match(/ · [0-9a-f]{4}/g)).toHaveLength(1)
+  })
+
+  it('拆分正文与后缀，非 4 位后缀保持原样', () => {
+    expect(splitTitleSuffix('修复登录 · a1b2')).toEqual({ body: '修复登录', suffix: ' · a1b2' })
+    expect(splitTitleSuffix('修复登录 · 分叉')).toEqual({ body: '修复登录 · 分叉', suffix: '' })
+    expect(splitTitleSuffix('')).toEqual({ body: '', suffix: '' })
   })
 })

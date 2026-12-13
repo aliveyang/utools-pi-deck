@@ -86,7 +86,8 @@ function createRpcEngine(deps = {}) {
   function keyOf(cwd, flags) {
     const f = flags || {}
     // 工作台按会话隔离进程：同一目录下两个会话可并行，互不串上下文
-    return [core.effectiveCwd(cwd), core.buildPermArgs(f.tool, f).join('\0'), f.systemPrompt || '', f.sessionId || ''].join('\x1f')
+    // approvalMode 参与 key：切换审批策略后必须重建进程，避免旧策略残留
+    return [core.effectiveCwd(cwd), core.buildPermArgs(f.tool, f).join('\0'), f.systemPrompt || '', f.sessionId || '', f.approvalMode || 'standard'].join('\x1f')
   }
 
   function send(e, cmdObj) {
@@ -134,9 +135,10 @@ function createRpcEngine(deps = {}) {
     const wantModel = typeof f.model === 'string' ? f.model.trim() : ''
     if (wantModel && !wantModel.startsWith('-') && !/[\r\n\0]/.test(wantModel)) args.push('--model', wantModel)
     const subTools = core.subagentToolsFor ? core.subagentToolsFor(f.tool).join(',') : ''
+    const approvalMode = ['standard', 'auto-edit', 'yolo'].includes(f.approvalMode) ? f.approvalMode : 'standard'
     const child = spawn(node, args, {
       cwd: core.effectiveCwd(cwd),
-      env: { ...process.env, PIDECK_SUBAGENT_TOOLS: subTools },
+      env: { ...process.env, PIDECK_SUBAGENT_TOOLS: subTools, PIDECK_APPROVAL_MODE: approvalMode },
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     })

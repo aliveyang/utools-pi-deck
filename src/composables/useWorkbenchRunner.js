@@ -3,7 +3,7 @@ import { ref, computed } from 'vue'
 import { TOOL_PRESETS } from '../groups.js'
 import { isRiskyTool, activeRiskSummary, parseApprovalTitle, PI_INSTALL_CMD } from '../constants.js'
 import { extractSubagents } from '../utils.js'
-import { createSession, updateSession, listSessions, titleFromText } from '../sessions.js'
+import { createSession, updateSession, listSessions, titleFromText, newMsgId, branchTitle } from '../sessions.js'
 
 function truncateToolResult(val) {
   if (val == null) return val
@@ -54,6 +54,8 @@ export function useWorkbenchRunner({
   let historyFallbackNotified = false
   let pendingConfigRestart = false
   let sending = false
+  const lastApprovalNotifyAt = new Map()
+  const pendingSessionRestart = new Set()
 
   function newRunState(session, assistant) {
     return {
@@ -62,6 +64,7 @@ export function useWorkbenchRunner({
       assistant,
       phase: 'spawning',
       queuePos: 0,
+      startedAt: Date.now(),
       pendingText: '',
       pendingThinking: '',
       rafId: 0,
@@ -129,6 +132,7 @@ export function useWorkbenchRunner({
     const session = state.session
     if (state.assistant) {
       delete state.assistant.pending
+      if (state.startedAt) state.assistant.durationMs = Math.max(0, Date.now() - state.startedAt)
       if (aborted) state.assistant.aborted = true
       else if (error) state.assistant.error = error
       // 进程异常退出 / 超时：标记中断，保留已产生转录与 diff，供下次恢复或重试
@@ -141,6 +145,13 @@ export function useWorkbenchRunner({
       }
     }
     runStates.delete(sessionId)
+    // 运行期间切换过模型/权限/审批策略：等本次回答收口后再结束旧进程，避免中途杀进程
+    if (pendingSessionRestart.has(sessionId)) {
+      pendingSessionRestart.delete(sessionId)
+      if (session && session.piSessionId && window.piBridge && window.piBridge.stopSessionRpc) {
+        try { window.piBridge.stopSessionRpc(session.piSessionId) } catch (_) {}
+      }
+    }
     pendingApprovals.value = pendingApprovals.value.filter(a => a.sessionId !== sessionId)
     if (session) updateSession(session.id, { messages: session.messages, usage: session.usage, interrupted: session.interrupted || null })
     refreshSessionsKeep()
@@ -229,8 +240,15 @@ export function useWorkbenchRunner({
   }
 
   function toolForSession(session, g) {
-    const t = toolForSend(g)
     const ov = (session && session.overrides) || {}
+    // 会话级权限预设优先于项目/分组预设；未选择时沿用分组工具
+    const base = (ov.toolPreset && TOOL_PRESETS[ov.toolPreset]) ? TOOL_PRESETS[ov.toolPreset] : (g && g.tool)
+    const t = {
+      ...(base || TOOL_PRESETS.read),
+      list: ((base && base.list) || []).slice(),
+      mcpServers: (base && base.mcpServers) || '',
+      skillNames: ((base && base.skillNames) || []).slice(),
+    }
     if (ov.skills === 'off') t.skills = 'off'
     else if (ov.skills === 'all') t.skills = 'all'
     if (ov.mcp === 'off') t.mcp = 'off'
@@ -248,11 +266,16 @@ export function useWorkbenchRunner({
     const ov = (session && session.overrides) || {}
     return ov.thinking || (g && g.thinking) || ''
   }
+  function approvalModeForSession(session) {
+    const ov = (session && session.overrides) || {}
+    return ['standard', 'auto-edit', 'yolo'].includes(ov.approvalMode) ? ov.approvalMode : 'standard'
+  }
   function flagsForSession(session) {
     const s = session || currentSession.value
     return {
       tool: toolForSession(s, activeGroup.value),
       sessionId: (s && s.piSessionId) || '',
+      approvalMode: approvalModeForSession(s),
     }
   }
   function snapshotConfig(g) {
@@ -267,7 +290,8 @@ export function useWorkbenchRunner({
     const s = currentSession.value
     if (!s || s.mode !== 'workbench') return
     if (!window.piBridge || !window.piBridge.cancelSubagent) return showToast('当前环境不支持取消子代理')
-    window.piBridge.cancelSubagent(effectiveGroupCwd(activeGroup.value), flagsForSession(s))
+    const st = runStates.get(s.id)
+    window.piBridge.cancelSubagent((st && st.cwd) || effectiveGroupCwd(activeGroup.value), (st && st.flags) || flagsForSession(s))
       .then(() => showToast('已中止本轮运行（含子代理）'))
       .catch(e => showToast('取消失败：' + String((e && e.message) || e)))
   }
@@ -287,6 +311,22 @@ export function useWorkbenchRunner({
       )
       if (!currentSession.value || currentSession.value.id !== sid) return
       contextInfo.value = data && data.contextUsage ? data.contextUsage : null
+      // get_session_stats 返回的是整个会话的累计 token 与费用；不要再用单轮 usage 冒充会话用量
+      const t = data && data.tokens
+      const c = data && data.cost
+      if (t) {
+        s.usage = {
+          input: Number(t.input) || 0,
+          output: Number(t.output) || 0,
+          cacheRead: Number(t.cacheRead) || 0,
+          cacheWrite: Number(t.cacheWrite) || 0,
+          totalTokens: Number(t.total) || 0,
+          cost: c != null ? { total: Number(c) || 0 } : null,
+          scope: 'session',
+        }
+        // 累计用量也落盘，避免重启后抽屉退回上一轮的 per-turn 用量
+        if (s.mode === 'workbench') updateSession(s.id, { usage: s.usage }, { touch: false })
+      }
     } catch (_) {
       if (currentSession.value && currentSession.value.id === sid) contextInfo.value = null
     }
@@ -318,10 +358,11 @@ export function useWorkbenchRunner({
     if (!s || s.mode !== 'workbench' || !text || !runStates.has(s.id)) return false
     if (!piCapabilities.value.ok) { showToast(piCapabilities.value.reason || '当前 Pi 版本不支持插话'); return false }
     if (!window.piBridge || !window.piBridge.workbenchCommand) return false
+    const st = runStates.get(s.id)
     try {
       await window.piBridge.workbenchCommand(
-        effectiveGroupCwd(activeGroup.value),
-        flagsForSession(s),
+        (st && st.cwd) || effectiveGroupCwd(activeGroup.value),
+        (st && st.flags) || flagsForSession(s),
         'steer', { message: text },
       )
       const msgs = s.messages
@@ -329,7 +370,7 @@ export function useWorkbenchRunner({
       for (let i = msgs.length - 1; i >= 0; i--) {
         if (msgs[i] && msgs[i].role === 'assistant') { idx = i; break }
       }
-      const steerMsg = { role: 'user', text, steered: true }
+      const steerMsg = { id: newMsgId('u'), role: 'user', text, steered: true }
       if (idx >= 0) msgs.splice(idx, 0, steerMsg)
       else msgs.push(steerMsg)
       updateSession(s.id, { messages: s.messages })
@@ -399,7 +440,8 @@ export function useWorkbenchRunner({
     const overrides = { ...(s.overrides || {}) }
     next.messages = messages
     next.overrides = overrides
-    next.title = ((s.title || '工作台会话') + ' · ' + label).slice(0, 40)
+    const taken = new Set(listSessions({ mode: 'workbench' }).map(x => String(x.title || '')))
+    next.title = branchTitle(s.title || '工作台会话', taken)
     updateSession(next.id, {
       piSessionId: newId, messages, overrides, title: next.title,
       config: { ...(s.config || {}) },
@@ -481,18 +523,33 @@ export function useWorkbenchRunner({
       method: rec.method,
       title: parsedTitle.title || rec.title || rec.message || 'Pi 请求执行高风险操作',
       tool: parsedTitle.tool,
-      options: rec.method === 'confirm' ? ['允许', '拒绝'] : (Array.isArray(rec.options) ? rec.options : ['允许本次', '拒绝']),
+      options: rec.method === 'confirm'
+        ? ['允许', '拒绝']
+        : (Array.isArray(rec.options) && rec.options.length
+          ? rec.options
+          : ['允许本次', '本会话允许同类', '本会话完全放行', '拒绝']),
       sessionId: sessionId || '',
       cwd: (state && state.cwd) || effectiveGroupCwd(activeGroup.value),
       sessionTitle: (state && state.session && state.session.title) || '',
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 5 * 60 * 1000,
     }
     pendingApprovals.value.push(item)
     if (state) state.phase = 'awaiting_approval'
-    try {
-      if (notifyEnabled.value && typeof document !== 'undefined' && document.hidden && window.utools && window.utools.showNotification) {
-        window.utools.showNotification('PiDeck 等待审批：' + String(item.title).slice(0, 60))
-      }
-    } catch (_) {}
+    // 后台隐藏且等待超过 3s 才提醒；同一会话 30s 内不重复打扰
+    const sid = sessionId || '__global'
+    setTimeout(() => {
+      try {
+        if (!notifyEnabled.value || typeof document === 'undefined' || !document.hidden) return
+        if (!pendingApprovals.value.some(a => a.id === item.id)) return
+        const last = lastApprovalNotifyAt.get(sid) || 0
+        if (Date.now() - last < 30000) return
+        lastApprovalNotifyAt.set(sid, Date.now())
+        if (window.utools && window.utools.showNotification) {
+          window.utools.showNotification('PiDeck 等待审批：' + String(item.title).slice(0, 60))
+        }
+      } catch (_) {}
+    }, 3000)
   }
 
   function resolveApproval(choice, target) {
@@ -536,6 +593,12 @@ export function useWorkbenchRunner({
     const assistant = session.messages[session.messages.length - 1]
     const state = newRunState(session, assistant)
     state.cwd = effectiveGroupCwd(g)
+    // 运行期固定的进程参数：中途改审批/工具预设只影响下一次 spawn，插话/中止仍用当前进程
+    state.flags = {
+      tool: toolForSession(session, g),
+      sessionId: session.piSessionId || '',
+      approvalMode: approvalModeForSession(session),
+    }
     runStates.set(session.id, state)
     scrollChat(true)
     composerEl.value && composerEl.value.focusInput()
@@ -554,6 +617,7 @@ export function useWorkbenchRunner({
           promptPreview,
           hasLocalHistory: hadHistory,
           requireRpc: true,
+          approvalMode: approvalModeForSession(session),
         },
         {
           onEvent: rec => {
@@ -581,7 +645,7 @@ export function useWorkbenchRunner({
             if (state.finalized || !state.assistant) return
             flushRunDeltas(state)
             if (phase === 'start') {
-              state.assistant.tools.push({ id: id || ('t' + Date.now() + Math.random()), name, args: payload })
+              state.assistant.tools.push({ id: id || ('t' + Date.now() + Math.random()), name, args: payload, startedAt: Date.now() })
             } else {
               const t = id
                 ? state.assistant.tools.find(x => x.id === id && x.result === undefined)
@@ -593,7 +657,11 @@ export function useWorkbenchRunner({
               }
             }
           },
-          onUsage: usage => { if (!state.finalized) session.usage = usage },
+          onUsage: usage => {
+            if (state.finalized) return
+            session.usage = usage
+            if (state.assistant) state.assistant.usage = usage
+          },
           onQueue: info => {
             if (info && info.position) { state.phase = 'queued'; state.queuePos = info.position }
           },
@@ -693,9 +761,9 @@ export function useWorkbenchRunner({
       const imageRefs = outImages.length ? { imageCount: outImages.length, imagePaths } : {}
       const fileRefs = fileNames.length ? { fileNames, filePaths: outFiles } : {}
       const fallbackUserText = outImages.length ? '(图片)' : '(附件)'
-      session.messages.push({ role: 'user', text: userText || fallbackUserText, ...imageRefs, ...fileRefs })
+      session.messages.push({ id: newMsgId('u'), role: 'user', text: userText || fallbackUserText, ...imageRefs, ...fileRefs })
       if (session.title === '新对话') session.title = titleFromText(userText || fallbackUserText)
-      session.messages.push({ role: 'assistant', text: '', thinking: '', tools: [], error: '', aborted: false })
+      session.messages.push({ id: newMsgId('a'), role: 'assistant', text: '', thinking: '', tools: [], error: '', aborted: false })
       updateSession(session.id, { config: { ...g }, messages: session.messages, title: session.title })
 
       inputText.value = ''
@@ -755,7 +823,7 @@ export function useWorkbenchRunner({
     try {
       const prevTail = session.messages.slice(userIdx + 1)
       session.messages.splice(userIdx + 1)
-      session.messages.push({ role: 'assistant', text: '', thinking: '', tools: [], error: '', aborted: false })
+      session.messages.push({ id: newMsgId('a'), role: 'assistant', text: '', thinking: '', tools: [], error: '', aborted: false })
 
       await prewarmActive(session.piSessionId).catch(() => {})
       if (runStates.has(session.id)) {
@@ -823,10 +891,18 @@ export function useWorkbenchRunner({
     }
     s.overrides = next
     updateSession(s.id, { overrides: next })
+    if (runStates.has(s.id)) {
+      // 会话运行中不立即杀进程：记录待重启，收口后再 stopSessionRpc
+      pendingSessionRestart.add(s.id)
+      showToast('新参数将在当前回答结束后生效')
+      return
+    }
     try {
       if (window.piBridge && window.piBridge.stopSessionRpc) window.piBridge.stopSessionRpc(s.piSessionId)
     } catch (_) {}
-    if (runStates.has(s.id)) showToast('新参数将在当前回答结束后生效')
+    if (patch && patch.approvalMode === 'yolo') showToast('已切换为「完全自主（免审批）」；工具执行仍写入本机审计')
+    else if (patch && patch.approvalMode === 'auto-edit') showToast('已切换为「自动放行编辑」：edit/write 免审批，Shell/MCP 仍需确认')
+    else if (patch && Object.prototype.hasOwnProperty.call(patch, 'approvalMode')) showToast('已恢复「标准审批」')
     else showToast('会话参数已更新')
   }
 
@@ -882,7 +958,7 @@ export function useWorkbenchRunner({
     sessionRiskConfirmed, pendingRiskConfirm, sessionConfirm, pendingApprovals, approvalCurrent,
     currentQueuePosition, currentWidgets, piCapabilities, currentChangeMsg, currentSubagents,
     riskSummaryText, newRunState, scheduleRunFlush, finalizeRun, notifyBackground,
-    flagsForSession, cancelSubagent, refreshContextStats, compactSession,
+    flagsForSession, toolForSession, approvalModeForSession, cancelSubagent, refreshContextStats, compactSession,
     openForkPicker, doFork, cloneCurrent, resolveApproval,
     resetSessionRisk, cancelRiskSend, wasPendingRegenerate,
     sendWorkbench, regenerateWorkbench, cancel, cancelAllRuns,

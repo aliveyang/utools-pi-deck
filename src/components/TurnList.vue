@@ -23,7 +23,7 @@ defineProps({
   quickMode: { type: Boolean, default: false },
   canEdit: { type: Boolean, default: false },
 })
-const emit = defineEmits(['earlier', 'chip', 'copy', 'link', 'preview', 'regenerate', 'installPi', 'openConfig', 'recheckEnv', 'copyImage', 'saveImage', 'edit', 'cancelSubagent'])
+const emit = defineEmits(['earlier', 'chip', 'copy', 'link', 'preview', 'regenerate', 'installPi', 'openConfig', 'recheckEnv', 'copyImage', 'saveImage', 'edit', 'fork', 'open-file', 'cancelSubagent', 'analyze'])
 </script>
 
 <template>
@@ -93,7 +93,7 @@ const emit = defineEmits(['earlier', 'chip', 'copy', 'link', 'preview', 'regener
 
     <TurnItem
       v-for="(m, i) in visible"
-      :key="`${sessionId || 'new'}:${hiddenCount + i}`"
+      :key="m.id || `${sessionId || 'new'}:${hiddenCount + i}`"
       :msg="m"
       :variant="variant"
       :running="running"
@@ -107,7 +107,10 @@ const emit = defineEmits(['earlier', 'chip', 'copy', 'link', 'preview', 'regener
       @copy-image="emit('copyImage', $event)"
       @save-image="emit('saveImage', $event)"
       @edit="emit('edit', $event)"
+      @fork="emit('fork', $event)"
+      @open-file="emit('open-file', $event)"
       @cancel-subagent="emit('cancelSubagent', $event)"
+      @analyze="emit('analyze', $event)"
     />
 
     <div v-if="usage" class="usage">{{ usage }}</div>

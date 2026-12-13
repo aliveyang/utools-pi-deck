@@ -93,6 +93,8 @@ export function normalizeGroup(g) {
     thinking: src.thinking || '',
     cwd: src.cwd || '',
     targetLang: src.targetLang || '',
+    // 项目分组只存在于本机内存：cwd 为绝对路径，绝不写回同步库
+    localOnly: !!src.localOnly,
     tool: {
       list: rawTool.list.filter(n => TOOL_NAMES.includes(n)),
       mcp: rawTool.mcp === 'all' || rawTool.mcp === 'servers' ? rawTool.mcp : 'off',
@@ -118,7 +120,9 @@ export function loadGroups() {
 }
 
 export function saveGroups(groups) {
-  write(KEY, (groups || []).map(normalizeGroup))
+  // 项目分组携带本机绝对路径 cwd，只存在内存；旧分组/预设才写入同步库
+  const persistable = (groups || []).filter(g => g && !g.localOnly)
+  write(KEY, persistable.map(normalizeGroup))
 }
 
 export function saveActiveId(id) {

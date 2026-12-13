@@ -1,27 +1,18 @@
 <script setup>
-import { ref, reactive, computed, onMounted, onUnmounted, nextTick, watch } from 'vue'
+import { ref, reactive, computed, onMounted, onUnmounted, nextTick, watch, provide } from 'vue'
 import { loadGroups, saveGroups, saveActiveId } from './groups.js'
 import { readCacheMetaAsync, readLocalAsync, writeCache, loadPrefsBundle, savePrefsBundle, savePrefsPatch } from './storage.js'
 import { toolSummary, sendKeyLabel } from './constants.js'
 import { perfNow } from './utils.js'
 import { loadQuickGroups, saveQuickGroups, normalizeQuickGroup } from './quick/groups.js'
 import Icon from './components/Icon.vue'
-import Sidebar from './components/Sidebar.vue'
-import TopRail from './components/TopRail.vue'
-import StatusReadout from './components/StatusReadout.vue'
-import QuickStatus from './components/QuickStatus.vue'
-import TurnList from './components/TurnList.vue'
-import Composer from './components/Composer.vue'
-import QuickImageComposer from './components/QuickImageComposer.vue'
-import WorkbenchBar from './components/WorkbenchBar.vue'
-import WorkbenchDrawer from './components/WorkbenchDrawer.vue'
-import SessionControls from './components/SessionControls.vue'
 import ForkPicker from './components/ForkPicker.vue'
 import ConfirmModal from './components/ConfirmModal.vue'
-import EnvBanner from './components/EnvBanner.vue'
 import HistoryDrawer from './components/HistoryDrawer.vue'
 import SettingsModal from './components/SettingsModal.vue'
-import { listSessions, deleteSession, collectSessionImagePaths } from './sessions.js'
+import QuickWorkspace from './views/QuickWorkspace.vue'
+import WorkbenchView from './views/WorkbenchView.vue'
+import { listSessions, deleteSession, collectSessionImagePaths, createSession } from './sessions.js'
 import { useToast } from './composables/useToast.js'
 import { usePrefs } from './composables/usePrefs.js'
 import { usePiEnv } from './composables/usePiEnv.js'
@@ -142,8 +133,6 @@ let unmounted = false
 let idleTimers = []
 let scrollScheduled = false
 let filesReqSeq = 0
-let filePreviewSeq = 0
-const filePreview = ref(null)
 
 const { toast, showToast, copyText } = useToast()
 const { pendingKey: deleteConfirmId, confirm: confirmDelete, reset: resetDeleteConfirm } = useConfirm()
@@ -167,35 +156,13 @@ function openDrawer(tab) {
 function closeDrawer() { drawerOpen.value = false; resetFilePanel() }
 function switchDrawerTab(tab) {
   drawerTab.value = tab || 'context'
-  if (drawerTab.value !== 'files') closeFilePreview()
-  else refreshFiles()
+  if (drawerTab.value === 'files') refreshFiles()
 }
-async function previewWorkspaceFile(rel) {
-  if (!window.piBridge || !window.piBridge.readWorkspaceFile) return showToast('当前环境不支持文件预览')
-  const seq = ++filePreviewSeq
-  filePreview.value = { path: rel, loading: true, text: '', error: '' }
-  try {
-    const r = await window.piBridge.readWorkspaceFile(effectiveGroupCwd(activeGroup.value), rel)
-    if (seq !== filePreviewSeq) return
-    filePreview.value = r && r.ok
-      ? { path: rel, loading: false, text: r.text, size: r.size, error: '' }
-      : { path: rel, loading: false, text: '', error: (r && r.error) || '读取失败' }
-  } catch (e) {
-    if (seq !== filePreviewSeq) return
-    filePreview.value = { path: rel, loading: false, text: '', error: String((e && e.message) || e) }
-  }
-}
-function closeFilePreview() { filePreviewSeq++; filePreview.value = null }
 function resetFilePanel() {
   filesReqSeq++
   files.value = []
   filesLoading.value = false
-  closeFilePreview()
   if (drawerOpen.value && drawerTab.value === 'files' && mode.value === 'workbench') refreshFiles()
-}
-function revealWorkspacePath(rel) {
-  if (!window.piBridge || !window.piBridge.revealWorkspacePath) return showToast('当前环境不支持打开文件夹')
-  if (!window.piBridge.revealWorkspacePath(effectiveGroupCwd(activeGroup.value), rel || '')) showToast('无法打开该位置')
 }
 function setNotifyEnabled(v) {
   notifyEnabled.value = !!v
@@ -353,7 +320,7 @@ const {
   sessionRiskConfirmed, pendingRiskConfirm, sessionConfirm, pendingApprovals, approvalCurrent,
   currentQueuePosition, currentWidgets, piCapabilities, currentChangeMsg, currentSubagents,
   riskSummaryText, newRunState, scheduleRunFlush, finalizeRun, notifyBackground,
-  flagsForSession, cancelSubagent, refreshContextStats, compactSession,
+  flagsForSession, toolForSession, cancelSubagent, refreshContextStats, compactSession,
   openForkPicker, doFork, cloneCurrent, resolveApproval,
   resetSessionRisk, cancelRiskSend, wasPendingRegenerate,
   sendWorkbench, regenerateWorkbench, cancel, cancelAllRuns,
@@ -384,7 +351,7 @@ const {
 })
 
 const {
-  historySessions, refreshSessions, refreshSessionsKeep, openHistory,
+  historySessions, allWorkbenchSessions, refreshSessions, refreshSessionsKeep, openHistory,
   loadSession, switchMode, switchHistoryMode, selectGroup, newChat,
   deleteUnreferencedImages, removeSession, renameSession, exportCurrent,
   clearQuickHistory, clearWorkbenchHistory, clearImagesOnly, clearAllConversations,
@@ -401,6 +368,7 @@ const {
 })
 
 function requestDeleteSession(id) { confirmDelete(id, () => removeSession(id)) }
+function deleteSessionNow(id) { resetDeleteConfirm(); removeSession(id) }
 function confirmRiskSend() {
   sessionRiskConfirmed.value = true
   pendingRiskConfirm.value = false
@@ -693,6 +661,91 @@ onUnmounted(() => {
 watch(activeId, id => { if (initialMountDone) saveActiveId(id) })
 watch(activeQuickId, id => { if (initialMountDone) savePrefsPatch({ activeQuickId: id }) })
 
+// ---------- 视图桥接：会话采纳 / 草稿会话 / 会话级参数 / ! Shell ----------
+function setComposerEl(el) { composerEl.value = el || null }
+function setChatEl(el) { chatEl.value = el || null }
+
+function adoptSession(s) {
+  if (!s) return
+  resetEditing()
+  currentSession.value = s
+  errorMsg.value = ''
+  contextInfo.value = null
+  legacyReadOnly.value = false
+  resetSessionRisk()
+  resetPaging()
+  refreshSessionsKeep()
+  nextTick(() => scrollChat(true))
+  requestAnimationFrame(() => {
+    refreshContextStats()
+    maybePrewarmRpc()
+  })
+}
+
+function ensureWorkbenchSession() {
+  const cur = currentSession.value
+  if (cur && cur.mode === 'workbench') return cur
+  const g = activeGroup.value || groups.value[0]
+  if (!g) return null
+  const s = createSession(g.id, {
+    cwd: effectiveGroupCwd(g),
+    tool: g.tool,
+    model: g.model,
+    thinking: g.thinking,
+    prompt: g.prompt,
+  }, { mode: 'workbench' })
+  adoptSession(s)
+  return s
+}
+
+function requestSessionOption(patch) {
+  const p = { ...(patch || {}) }
+  ensureWorkbenchSession()
+  const s = currentSession.value
+  const isYolo = p.approvalMode === 'yolo'
+  const isAutoEdit = p.approvalMode === 'auto-edit'
+  const risky = isYolo || isAutoEdit || p.toolPreset === 'full' || p.toolPreset === 'edit'
+  if (risky) {
+    sessionConfirm.value = {
+      title: isYolo ? '开启「完全自主（免审批）」？' : isAutoEdit ? '开启「自动放行编辑」？' : '确认放宽当前会话工具权限？',
+      message: isYolo
+        ? '本会话所有工具将直接执行、不再弹出审批；每次工具调用与文件改动仍完整写入本机审计。可随时切回标准审批。'
+        : isAutoEdit
+          ? '本会话 edit / write 将自动放行，Shell、MCP 与其它扩展工具仍需逐次审批；所有执行仍写入本机审计。可随时切回标准审批。'
+          : '该权限预设允许修改文件或执行命令，发送消息前仍会显示风险确认。',
+      detail: [`会话：${s ? (s.title || '未命名') : '新会话'}`, '范围：当前会话'],
+      confirmText: '确认开启',
+      patch: p,
+    }
+    return
+  }
+  onSessionOverride(p)
+}
+
+function sendShellCommand(raw) {
+  const command = String(raw || '').trim()
+  if (!command) return
+  const s = ensureWorkbenchSession()
+  if (!s) return
+  // 合规：不再经 preload 直连执行命令；以普通消息交给 pi 的 bash 工具，走审批门
+  const tool = toolForSession(s, activeGroup.value)
+  const list = (tool && Array.isArray(tool.list)) ? tool.list : []
+  if (!list.includes('bash') && !list.includes('powershell')) {
+    showToast('当前会话未启用 bash 工具；请在会话权限中开启后再用 ! 执行命令')
+    return
+  }
+  inputText.value = [
+    '请使用 bash 工具执行下面的命令，并原样返回输出（不要修改命令）：',
+    '',
+    '```sh',
+    command,
+    '```',
+  ].join('\n')
+  nextTick(() => {
+    Promise.resolve(send()).catch(e => showToast('发送失败：' + String((e && e.message) || e)))
+  })
+}
+
 function onSaveGroup(next, silent, opts) {
   const forceRefreshEnv = !!(opts && opts.forceRefreshEnv)
   const idx = groups.value.findIndex(g => g.id === next.id)
@@ -832,266 +885,47 @@ function onDeleteQuickGroup(g) {
   showSettings.value = false
   showToast(list.length ? `已删除分组「${g.name}」及 ${list.length} 个对话` : `已删除分组「${g.name}」`)
 }
+
+// ---------- 共享上下文：App 只保留全局状态/设置/生命周期，视图通过 inject 使用 ----------
+const viewState = reactive({
+  mode, layout, groups, quickGroups, activeId, activeQuickId, activeGroup, activeQuickGroup,
+  visibleGroups, visibleActiveId, activeKey, sessions, allWorkbenchSessions, currentSession, messages,
+  visibleMessages, hiddenCount, PAGE_SIZE, usageLine, emptyCopy,
+  inputText, images, attachedFiles, files, filesLoading, skills, templates, models, defaults,
+  envInfo, piStatus, engine, rpcStatus, showEnvHelp, needModelConfig, onboardingState,
+  running, anyRunning, runStates, runningGroupIds, runningSessionIds, quickRunCount, runPhase,
+  errorMsg, showSettings, showHistory, previewImage, drawerOpen, drawerTab, notifyEnabled, legacyReadOnly,
+  defaultCwd, sendKeyMode, activeCwdLabel, sendKeyChip, isMac,
+  contextInfo, compacting, cloning, currentQueuePosition, currentWidgets, piCapabilities,
+  currentChangeMsg, currentSubagents, pendingApprovals, approvalCurrent, pendingRiskConfirm,
+  riskSummaryText, sessionConfirm, sessionRiskConfirmed, editingMessage,
+  quickState, quickProvider, quickConfigured, quickProviderName, quickModelName, quickInvalid,
+  deleteConfirmId,
+})
+const viewActions = {
+  send, regenerate, cancel, cancelAllRuns, resolveApproval, confirmRiskSend, cancelRiskSend,
+  editUserMessage, cancelEditing, refreshFiles, openDrawer, closeDrawer, switchDrawerTab,
+  deleteSessionNow, showToast, copyText, openExternal,
+  openSettingsTab, openQuickGroupSettings, pickGroupCwd, onQuickUpdateGroup, setQuickLang,
+  updateQuickImageOption, fillChip, newChat, selectGroup, loadSession, requestDeleteSession,
+  exportCurrent, openHistory, switchMode, switchHistoryMode, renameSession, setLayout,
+  setSendKeyMode, toggleSendKey, readImageFile, addAttachedFile, addImage,
+  requestInstallPi, recheckEnv, installPi, compactSession, openForkPicker, doFork, cloneCurrent,
+  cancelSubagent, refreshContextStats, continueLegacy, showEarlier, copyGeneratedImage,
+  saveGeneratedImage, openPath, setDefaultCwd, pickDefaultCwd, displayCwd, bumpWorkspaceAuth,
+  onSaveGroup, onDeleteGroup, onQuickGroupsSaved, onDeleteQuickGroup,
+  clearQuickHistory, clearWorkbenchHistory, clearImagesOnly, clearAllConversations,
+  onSessionOverride, requestSessionOption, confirmSessionOverride, onConfigSaved,
+  refreshSessionsKeep, adoptSession, ensureWorkbenchSession, sendShellCommand,
+  setComposerEl, setChatEl, flagsForSession,
+}
+provide('pideck', { state: viewState, actions: viewActions })
 </script>
 
 <template>
   <div class="app" :class="'layout-' + layout">
-    <EnvBanner
-      v-if="mode === 'workbench'"
-      :pi-status="piStatus"
-      :env-info="envInfo"
-      :show-env-help="showEnvHelp"
-      :needs-config="needModelConfig"
-      @toggle-help="showEnvHelp = !showEnvHelp"
-      @recheck="recheckEnv"
-      @install-pi="requestInstallPi"
-      @config="openSettingsTab('diag')"
-      @open-link="openExternal"
-      @copy-cmd="copyText"
-      @open-path="openPath"
-    />
-
-    <div class="shell">
-      <Sidebar
-        v-if="layout === 'classic'"
-        :groups="visibleGroups"
-        :active-id="visibleActiveId"
-        :sessions="sessions"
-        :current-session-id="currentSession ? currentSession.id : ''"
-        :confirm-delete-id="deleteConfirmId"
-        :mode="mode"
-        :running-group-ids="runningGroupIds"
-        :running-session-ids="runningSessionIds"
-        @new-chat="newChat"
-        @select-group="selectGroup"
-        @load-session="loadSession"
-        @request-delete-session="requestDeleteSession"
-        @export-current="exportCurrent"
-        @open-history="openHistory"
-        @open-settings="showSettings = true"
-        @switch-layout="setLayout('console')"
-        @switch-mode="switchMode"
-      />
-
-      <div class="shell-main">
-        <TopRail
-          v-if="layout === 'console'"
-          :groups="visibleGroups"
-          :active-id="visibleActiveId"
-          :mode="mode"
-          :running-group-ids="runningGroupIds"
-          @select-group="selectGroup"
-          @new-chat="newChat"
-          @open-history="openHistory"
-          @export-current="exportCurrent"
-          @switch-layout="setLayout('classic')"
-          @open-settings="showSettings = true"
-          @switch-mode="switchMode"
-        />
-
-        <header v-else class="panel-head">
-          <span class="panel-title">{{ activeGroup && activeGroup.name }}</span>
-          <QuickStatus
-            v-if="mode === 'quick'"
-            :provider-name="quickProviderName"
-            :model-name="quickModelName"
-            :invalid="quickInvalid"
-            :configured="quickConfigured"
-            @open="openQuickGroupSettings"
-          />
-          <StatusReadout
-            v-else-if="activeGroup"
-            variant="header"
-            :group="activeGroup"
-            :models="models"
-            :defaults="defaults"
-            :cwd-label="activeCwdLabel"
-            :rpc-status="rpcStatus"
-            :disabled="running"
-            @update-group="onQuickUpdateGroup"
-            @pick-cwd="pickGroupCwd"
-            @open-group-settings="openSettingsTab('groups', { editGroupId: activeGroup.id })"
-          />
-        </header>
-
-        <div ref="chatEl" class="chat">
-          <TurnList
-            :variant="layout"
-            :session-id="currentSession ? currentSession.id : ''"
-            :visible="visibleMessages"
-            :total="messages.length"
-            :hidden-count="hiddenCount"
-            :page-size="PAGE_SIZE"
-            :running="running"
-            :run-phase="runPhase"
-            :usage="usageLine"
-            :error="errorMsg"
-            :empty-desc="emptyCopy.desc"
-            :chips="emptyCopy.chips"
-            :send-key-chip="sendKeyChip"
-            :onboarding-state="mode === 'workbench' ? onboardingState : ''"
-            :env-info="envInfo"
-            :quick-mode="mode === 'quick'"
-            :can-edit="mode === 'quick' && !(activeQuickGroup && activeQuickGroup.kind === 'image')"
-            @earlier="showEarlier"
-            @chip="fillChip"
-            @copy="copyText"
-            @link="openExternal"
-            @preview="previewImage = $event"
-            @regenerate="regenerate"
-            @install-pi="requestInstallPi"
-            @open-config="openSettingsTab('diag')"
-            @recheck-env="recheckEnv"
-            @copy-image="copyGeneratedImage"
-            @save-image="saveGeneratedImage"
-            @edit="editUserMessage"
-            @cancel-subagent="cancelSubagent"
-          />
-        </div>
-
-        <SessionControls
-          v-if="mode === 'workbench' && currentSession && currentSession.mode === 'workbench'"
-          :session="currentSession"
-          :group="activeGroup"
-          :models="models"
-          :defaults="defaults"
-          :disabled="running"
-          @change="onSessionOverride"
-        />
-
-        <div v-if="mode === 'workbench' && currentWidgets.length" class="wb-widget">
-          <div v-for="(line, i) in currentWidgets" :key="i" class="wb-widget-line">{{ line }}</div>
-        </div>
-
-        <div v-if="mode === 'workbench' && currentSession && legacyReadOnly" class="readonly-banner">
-          <span>该历史会话没有本机 Pi 会话文件，仅可查看（旧版工作台记录）。</span>
-          <button class="mini-btn" @click="continueLegacy">新上下文继续</button>
-        </div>
-
-        <WorkbenchBar
-          v-if="mode === 'workbench'"
-          :context="contextInfo"
-          :running-count="runStates.size"
-          :max-count="2"
-          :current-running="running"
-          :queue-position="currentQueuePosition"
-          :compacting="compacting"
-          :cloning="cloning"
-          :can-fork="!!(currentSession && currentSession.mode === 'workbench' && currentSession.piSessionId)"
-          :approval-count="pendingApprovals.length"
-          :subagent-count="currentSubagents.filter(a => a.status === 'running').length"
-          :change-count="currentChangeMsg && currentChangeMsg.gitChanges ? currentChangeMsg.gitChanges.changedCount : 0"
-          :caps="piCapabilities"
-          @compact="compactSession"
-          @stop-all="cancelAllRuns"
-          @fork="openForkPicker"
-          @clone="cloneCurrent"
-          @open-drawer="openDrawer"
-        />
-
-        <div v-if="mode === 'quick' && quickRunCount" class="quick-run-bar">
-          <span>{{ quickRunCount }} 个任务运行中</span>
-          <button class="mini-btn" @click="cancelAllRuns">全部停止</button>
-        </div>
-
-        <Composer
-          v-if="mode === 'workbench' || !(activeQuickGroup && activeQuickGroup.kind === 'image')"
-          ref="composerEl"
-          v-model="inputText"
-          :variant="layout"
-          :images="images"
-          :attached-files="attachedFiles"
-          :skills="mode === 'quick' ? [] : skills"
-          :templates="mode === 'quick' ? [] : templates"
-          :files="mode === 'quick' ? [] : files"
-          :files-loading="filesLoading"
-          :active-group="activeGroup"
-          :models="models"
-          :defaults="defaults"
-          :cwd-label="activeCwdLabel"
-          :rpc-status="rpcStatus"
-          :running="running"
-          :send-key-mode="sendKeyMode"
-          :is-mac="isMac"
-          :pending-risk-confirm="pendingRiskConfirm"
-          :active-risk-summary="riskSummaryText"
-          :quick-mode="mode === 'quick'"
-          :quick-kind="activeQuickGroup ? activeQuickGroup.kind : 'chat'"
-          :quick-provider-name="quickProviderName"
-          :quick-model-name="quickModelName"
-          :quick-invalid="quickInvalid"
-          :quick-configured="quickConfigured"
-          :target-lang="activeQuickGroup ? (activeQuickGroup.targetLang || '') : '中英互译'"
-          :pending-approval="mode === 'workbench' ? approvalCurrent : null"
-          :can-steer="mode === 'workbench' && piCapabilities.ok"
-          :editing-message="editingMessage"
-          @send="send"
-          @cancel="cancel"
-          @confirm-risk="confirmRiskSend"
-          @cancel-risk="cancelRiskSend"
-          @read-image-file="readImageFile"
-          @remove-image="images.splice($event, 1)"
-          @add-file="addAttachedFile"
-          @remove-file="attachedFiles.splice($event, 1)"
-          @request-files="refreshFiles"
-          @preview="previewImage = $event"
-          @toggle-send-key="toggleSendKey"
-          @update-group="onQuickUpdateGroup"
-          @pick-cwd="pickGroupCwd"
-          @open-group-settings="mode === 'quick' ? openQuickGroupSettings() : (activeGroup && openSettingsTab('groups', { editGroupId: activeGroup.id }))"
-          @open-quick-settings="openQuickGroupSettings"
-          @set-target-lang="setQuickLang"
-          @resolve-approval="resolveApproval"
-          @cancel-edit="cancelEditing"
-          @notify="showToast"
-        />
-
-        <QuickImageComposer
-          v-if="mode === 'quick' && activeQuickGroup && activeQuickGroup.kind === 'image'"
-          v-model="inputText"
-          :variant="layout"
-          :size="activeQuickGroup.size || '1024x1024'"
-          :n="activeQuickGroup.n || 1"
-          :running="running"
-          :configured="quickConfigured && !!quickModelName"
-          :provider-name="quickProviderName"
-          :model-name="quickModelName"
-          :send-key-mode="sendKeyMode"
-          :is-mac="isMac"
-          @update:size="updateQuickImageOption('size', $event)"
-          @update:n="updateQuickImageOption('n', $event)"
-          @send="send"
-          @cancel="cancel"
-          @open-settings="openQuickGroupSettings"
-        />
-
-        <WorkbenchDrawer
-          v-if="mode === 'workbench'"
-          :open="drawerOpen"
-          :tab="drawerTab"
-          :context="contextInfo"
-          :session="currentSession"
-          :change-msg="currentChangeMsg"
-          :files="files"
-          :files-loading="filesLoading"
-          :file-preview="filePreview"
-          :subagents="currentSubagents"
-          :approvals="pendingApprovals"
-          :compacting="compacting"
-          :session-running="running"
-          :caps="piCapabilities"
-          @close="closeDrawer"
-          @switch-tab="switchDrawerTab"
-          @compact="compactSession"
-          @resolve-approval="resolveApproval"
-          @cancel-subagent="cancelSubagent"
-          @preview-file="previewWorkspaceFile"
-          @close-preview="closeFilePreview"
-          @reveal-path="revealWorkspacePath"
-          @refresh-files="refreshFiles"
-        />
-      </div>
-    </div>
+    <QuickWorkspace v-if="mode === 'quick'" />
+    <WorkbenchView v-else />
 
     <HistoryDrawer
       v-if="showHistory"
@@ -1110,7 +944,7 @@ function onDeleteQuickGroup(g) {
     <SettingsModal
       v-if="showSettings"
       ref="settingsModalEl"
-      :groups="groups"
+      :groups="groups.filter(g => !g.localOnly)"
       :models="models"
       :skills="skills"
       :defaults="defaults"

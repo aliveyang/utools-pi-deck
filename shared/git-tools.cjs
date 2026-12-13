@@ -111,9 +111,42 @@ function formatUntrackedContent(text, remaining) {
   }
 }
 
+const BRANCH_RE = /^(?!-)(?!.*\.\.)(?!.*@\{)(?!.*\/\/)[A-Za-z0-9._\/-]{1,100}$/
+const WORKTREE_TARGET_RE = /[\r\n\0]/
+
+function validBranch(name) {
+  const b = String(name || '').trim()
+  if (!BRANCH_RE.test(b)) return ''
+  if (b.endsWith('/') || b.endsWith('.') || b.endsWith('.lock')) return ''
+  return b
+}
+
+function parsePorcelainWorktrees(out) {
+  const list = []
+  let cur = null
+  for (const line of String(out || '').split('\n')) {
+    if (!line.trim()) { if (cur) { list.push(cur); cur = null } continue }
+    if (line.startsWith('worktree ')) {
+      if (cur) list.push(cur)
+      cur = { path: line.slice('worktree '.length), head: '', branch: '', bare: false, detached: false }
+    } else if (cur && line.startsWith('HEAD ')) {
+      cur.head = line.slice(5).trim()
+    } else if (cur && line.startsWith('branch ')) {
+      cur.branch = line.slice(7).trim().replace(/^refs\/heads\//, '')
+    } else if (cur && line === 'bare') {
+      cur.bare = true
+    } else if (cur && line === 'detached') {
+      cur.detached = true
+    }
+  }
+  if (cur) list.push(cur)
+  return list
+}
+
 function createGitTools(deps) {
   const execSyncFn = (deps && deps.execFileSync) || childProcess.execFileSync
   const execAsyncFn = (deps && deps.execFile) || childProcess.execFile
+  const audit = (deps && typeof deps.auditRecord === 'function') ? deps.auditRecord : () => {}
 
   function run(cwd, args, extra) {
     try {
@@ -353,7 +386,108 @@ function createGitTools(deps) {
     return res
   }
 
-  return { isRepo, snapshot, summaryAsync, resolveWithin }
+  // ---------- Git Worktree：同仓 Worktree 归入同一项目组 ----------
+  async function repoRootAsync(cwd) {
+    const r = await runAsync(cwd, ['rev-parse', '--show-toplevel'])
+    return r.ok ? r.out.trim() : ''
+  }
+  async function currentBranchAsync(cwd) {
+    const r = await runAsync(cwd, ['rev-parse', '--abbrev-ref', 'HEAD'])
+    return r.ok ? r.out.trim() : ''
+  }
+  async function worktreeListAsync(cwd) {
+    if (!(await isRepoAsync(cwd))) return { ok: false, notGit: true, worktrees: [] }
+    const root = await repoRootAsync(cwd)
+    const r = await runAsync(cwd, ['worktree', 'list', '--porcelain'])
+    if (!r.ok) return { ok: false, error: r.error, worktrees: [] }
+    const list = parsePorcelainWorktrees(r.out)
+    const main = list.find(w => !w.bare && w.path && path.resolve(w.path) === path.resolve(root)) || list[0] || null
+    return {
+      ok: true,
+      root,
+      current: await currentBranchAsync(cwd),
+      main: main ? { path: main.path, branch: main.branch } : null,
+      worktrees: list.map(w => ({
+        path: w.path,
+        branch: w.branch,
+        head: w.head,
+        bare: w.bare,
+        detached: w.detached,
+        main: !!(main && w.path === main.path),
+      })),
+    }
+  }
+  async function worktreeAddAsync(cwd, parentDir, branch, opts) {
+    const o = opts || {}
+    if (!(await isRepoAsync(cwd))) return { ok: false, notGit: true }
+    const root = await repoRootAsync(cwd)
+    const rawParent = typeof parentDir === 'string' ? parentDir.trim() : ''
+    if (!rawParent || WORKTREE_TARGET_RE.test(rawParent) || !path.isAbsolute(rawParent)) return { ok: false, error: '目标父目录无效' }
+    let realParent
+    try {
+      realParent = fs.realpathSync(rawParent)
+      if (!fs.statSync(realParent).isDirectory()) throw new Error('not dir')
+    } catch (_) { return { ok: false, error: '目标父目录不可访问' } }
+    const name = validBranch(branch)
+    if (!name) return { ok: false, error: '分支名不合法' }
+    const repoName = path.basename(root) || 'repo'
+    const slug = name.replace(/[\\/]/g, '-')
+    const target = path.join(realParent, `${repoName}-${slug}`)
+    if (fs.existsSync(target)) return { ok: false, code: 'target_exists', error: `目标目录已存在：${target}` }
+    const args = o.createBranch
+      ? ['worktree', 'add', '-b', name, target]
+      : ['worktree', 'add', target, name]
+    const r = await runAsync(cwd, args)
+    if (!r.ok) {
+      const msg = String(r.error || '')
+      if (/already used by worktree|already checked out|is already checked out/i.test(msg)) {
+        return { ok: false, code: 'branch_in_use', error: '该分支已被其他 Worktree 占用' }
+      }
+      if (/a branch named .* already exists/i.test(msg)) {
+        return { ok: false, code: 'branch_exists', error: '同名分支已存在，请直接检出或换一个分支名' }
+      }
+      return { ok: false, error: msg || 'git worktree add 失败' }
+    }
+    try {
+      audit({ type: 'worktree', action: 'add', cwd: String(cwd).slice(0, 300), path: target.slice(0, 500), branch: name })
+    } catch (_) {}
+    return { ok: true, path: target, branch: name, root }
+  }
+  async function worktreeRemoveAsync(cwd, targetPath, opts) {
+    const o = opts || {}
+    if (!(await isRepoAsync(cwd))) return { ok: false, notGit: true }
+    const raw = typeof targetPath === 'string' ? targetPath.trim() : ''
+    if (!raw || WORKTREE_TARGET_RE.test(raw) || !path.isAbsolute(raw)) return { ok: false, error: 'Worktree 路径无效' }
+    let real
+    try {
+      real = fs.realpathSync(raw)
+      if (!fs.statSync(real).isDirectory()) throw new Error('not dir')
+    } catch (_) { return { ok: false, error: 'Worktree 路径不可访问' } }
+    const root = await repoRootAsync(cwd)
+    if (path.resolve(real) === path.resolve(root)) return { ok: false, error: '不能移除主工作区' }
+    let r = await runAsync(cwd, ['worktree', 'remove', real])
+    if (!r.ok && o.force !== true) {
+      const msg = String(r.error || '')
+      if (/modified or untracked|contains modified|is dirty/i.test(msg)) {
+        return { ok: false, dirty: true, error: 'Worktree 含未提交修改或未跟踪文件' }
+      }
+      return { ok: false, error: msg || '移除 Worktree 失败' }
+    }
+    if (!r.ok && o.force === true) {
+      r = await runAsync(cwd, ['worktree', 'remove', '--force', real])
+      if (!r.ok) return { ok: false, error: String(r.error || '强制移除 Worktree 失败') }
+    }
+    try {
+      audit({ type: 'worktree', action: 'remove', cwd: String(cwd).slice(0, 300), path: real.slice(0, 500), force: o.force === true })
+    } catch (_) {}
+    return { ok: true, path: real, removed: true }
+  }
+
+  return {
+    isRepo, snapshot, summaryAsync, resolveWithin,
+    worktreeListAsync, worktreeAddAsync, worktreeRemoveAsync,
+    repoRootAsync, currentBranchAsync,
+  }
 }
 
 const defaultTools = createGitTools()
@@ -363,4 +497,6 @@ module.exports = {
   createGitTools,
   resolveWithin,
   splitUnifiedDiff,
+  parsePorcelainWorktrees,
+  validBranch,
 }

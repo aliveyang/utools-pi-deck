@@ -123,15 +123,22 @@ PiDeck/
 5. **高风险工具最小默认权限与确认**：
    - 默认分组均为「纯文本」或「只读」，`tool.trust` 默认为 `false`（默认传 `--no-approve`，不自动批准项目级 `.pi` 配置）。
    - 分组设置页新增开启 `edit`/`write`/`bash`/`powershell` 或 `trust` 时需两步确认，并在 UI 标红提示；会话首次触发含高风险权限（含 MCP 与「扩展」开关）的发送前，须在输入区上方弹出确认条让用户确认生效权限与工作区目录。
-   - 工作台运行时必须通过 `--extension extensions/pideck-approval.js` 加载审批门；每个高风险工具调用只提供「允许本次 / 允许本会话 / 拒绝」，**不提供全局“总是允许”记忆**。审批是 UX 护栏，不是 OS 级沙箱。审批门覆盖 `edit` / `write` / `bash` / `powershell` 与 MCP 工具（`codemode` / `mcp__*`）；`run()` / `prewarmRpc()` / `workbenchCommand()` 在需要审批的权限已开启而审批门扩展缺失时必须拒绝（fail-closed）。
+   - 工作台运行时必须通过 `--extension extensions/pideck-approval.js` 加载审批门；每个高风险工具调用提供「允许本次 / 本会话允许同类 / 本会话完全放行 / 拒绝」四档，**不提供跨会话的全局“总是允许”记忆**。审批是 UX 护栏，不是 OS 级沙箱。审批门覆盖 `edit` / `write` / `bash` / `powershell` 与 MCP 工具（`codemode` / `mcp__*`），`edit` / `write` 视为同类；`run()` / `prewarmRpc()` / `workbenchCommand()` 在需要审批的权限已开启而审批门扩展缺失时必须拒绝（fail-closed）。
+   - 审批策略三档：`standard`（逐次审批，默认）、`auto-edit`（自动放行编辑/写入，命令仍需审批）、`yolo`（完全自主免审批）。切换到 `auto-edit` / `yolo` 以及会话级「可编辑 / 完整」权限预设必须经 UI 明确确认并标红；即使完全自主，每次工具调用与文件改动仍由 `runner.cjs` / `workspace-fs.cjs` 写入本机审计。
    - 自定义技能目录只能通过原生 `pickSkillDir()` 登记并写入本机 `config.json` 的 `approvedSkillDirs`，渲染层不得直接追加路径；移除只删登记项，不删磁盘文件。
 6. **快速模式与工作台新增通道边界**：
    - `quick*` 只接受 `providerId` / 模型 / 消息；API Key 解析与 HTTP 请求全部在 Node 侧完成，消息结构与体积经 `shared/quick-api.cjs` 的 `sanitizeMessages()` 校验，`providerId` 只能命中本机 `quick.json`。快速模式不支持环境变量型（`$VAR`）/ 命令型（`!cmd`）凭证；更换 Base URL 的协议 / 域名 / 端口时必须重新填写 Key；生图结果的远程地址仅允许 https 公网主机或与供应商同源（协议 / 域名 / 端口均相同）。
-   - `workbenchCommand` 仅允许白名单命令（`get_session_stats` / `compact` / `get_fork_messages` / `fork` / `clone` / `steer` / `follow_up` / `abort` / `set_session_name` / `get_state`），`sessionId` 必须匹配 `PI_SESSION_ID_RE`；禁止渲染层注入任意进程 flags。
+   - `workbenchCommand` 仅允许白名单命令（`get_session_stats` / `compact` / `get_fork_messages` / `fork` / `clone` / `steer` / `follow_up` / `abort` / `set_session_name` / `get_state` / `get_tree` / `navigate_tree`），`sessionId` 必须匹配 `PI_SESSION_ID_RE`；**禁止提供 `bash` 等任意命令执行通道（uTools 审核 2.2）**：输入框首字符 `!` 触发的命令改为普通用户消息交给 pi 的 `bash` 工具执行，并由审批门逐次确认（不进入 preload 的 RPC 白名单）；`navigate_tree` 的节点参数只允许字符串/数字白名单字段；禁止渲染层注入任意进程 flags。
    - `wb*` 的会话 id 必须匹配 `s-[a-z0-9]{4,60}`，单会话写入上限 16 MB；`git*` 的 snapshot ref 只接受 7–64 位十六进制（兼容 SHA-1 / SHA-256 仓库），只提供快照与本轮 diff、不提供回滚；diff 涉及的路径必须经 `resolveWithin()` 落在已授权工作区内。
    - MCP 配置由 `shared/mcp-store.cjs` 直接读写 `~/.pi/agent/mcp.json` / `<cwd>/.pi/mcp.json`（名称、URL、命令与参数均校验，返回值隐去 env/headers）；`mcpListAsync` 只读取配置、不拉起进程，仅用户主动点击「测试连接」时 `mcpTestAsync` 执行固定的 `pi mcp list --json`（会实际启动已启用的服务器进程），不接受渲染层参数；stdio 的 `command` 仅允许已知启动器（npx / pnpm dlx / uvx / uv tool run / python / node / bun / bunx / deno / docker）且不得内联执行代码（`node -e` / `python -c` / `deno eval`）；该限制用于防止误配置，不是安全边界（启动器本身可运行任意包与镜像）。
    - 内置扩展（`extensions/*.js`）保持明文可读；Plan/Todo/Subagent 仅在分组显式开启「扩展」时加载。
-   - 工作区文件预览仅通过 `readWorkspaceFile(cwd, rel)` 读取已授权工作区内 ≤512 KB 的文本文件（含 NUL 视为二进制并拒绝），不接受绝对路径；`revealWorkspacePath(cwd, rel)` 同样经 `resolveWithinRoot()` 的 realpath 校验，目录调用 `shellOpenPath`、文件仅调用 `shellShowItemInFolder`。本轮变更只统计快照之后的变化，快照前已存在的脏文件与未跟踪文件不得计入。
+   - 工作区文件预览仅通过 `readWorkspaceFile(cwd, rel)` 读取已授权工作区内 ≤2 MB 的文本文件（>512 KB 仅返回前 512 KB 预览且 `editable:false`，>2 MB 拒绝；含 NUL 视为二进制并拒绝），不接受绝对路径；`revealWorkspacePath(cwd, rel)` 同样经 `resolveWithinRoot()` 的 realpath 校验，目录调用 `shellOpenPath`、文件仅调用 `shellShowItemInFolder`。本轮变更只统计快照之后的变化，快照前已存在的脏文件与未跟踪文件不得计入。
+7. **工作区文件读写（`shared/workspace-fs.cjs`）与 Git Worktree 边界**：
+   - 新增的文件树/编辑器/新建/重命名/删除/导入全部走 `shared/workspace-fs.cjs`，渲染层只传 `cwd` + 工作区相对路径；`cwd` 必须命中 `preload.js` 的已授权工作区白名单（默认工作区或 `pickFolder` / `pickFiles` 登记目录），禁止绝对路径入参。
+   - 相对路径解析使用 `realpath` 包含校验并要求落在工作区根内，拒绝 `..` 穿越、跨盘符、符号链接逃逸，以及 `.git` / `GIT~1` 等保留段与 NTFS 冒号流；读文本 ≤2 MB（>512 KB 截断预览、>2 MB 拒绝）、读图 ≤4 MB 且禁 `.svg`；写入内容 ≤2 MB 且必须携带 `baseSha256`（不一致返回 `conflict`），保留原文件 BOM 与 CRLF/LF，同目录临时文件原子替换。
+   - 删除优先 `utools.shellTrashItem` 移入系统回收站，不可用时才降级永久删除并由前端二次确认；禁止删除工作区根目录；导入单文件 ≤100 MB，冲突策略仅 `ask / replace / skip`；所有写、删、移、导入结果都由 `preload.js` 按真实结果写入本机审计（只记录相对路径、动作与字节数，不记录文件内容）。
+   - Git Worktree 的 `list` 只读；`add` 的目标父目录必须先经原生 `pickFolder` 由用户选择并登记授权，再执行 `git worktree add`；`remove` 对脏 Worktree 先返回 `dirty` 由前端二次确认后才允许 `force`，并写入审计。`git*` 调用一律 `execFile` 数组参数，不拼接 shell。
+   - `wbUiState*` / `wbNative*` 仅读写 `getPluginLocalDataPath()/workbench` 下的 ui-state 与已授权工作区对应的 pi 原生 `.jsonl`；会话 id 与项目 key 做路径段清洗，禁止 `..` 与路径分隔符；对话正文只读，UI 状态绝不写回 `.jsonl` 或 `utools.dbStorage`；不提供 sidecar 旁路文件（每轮 diff 运行期计算，元数据存 ui-state）。
 
 ---
 

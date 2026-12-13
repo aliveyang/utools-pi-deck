@@ -153,3 +153,86 @@ describe('workbench-store', () => {
     expect(store.list()).toEqual([])
   })
 })
+
+describe('workbench-store · UI 状态 / pi 原生互通', () => {
+  it('ui-state 按项目/会话浅合并并限制非法键', () => {
+    expect(store.uiUpdate({ projects: { 'C:/proj': { pinned: true, alias: '主项目' } } })).toBe(true)
+    expect(store.uiUpdate({ projects: { 'C:/proj': { order: 2 }, '../evil': { pinned: true } }, sessions: { 's-abc123': { archived: true }, '../bad': { pinned: true } } })).toBe(true)
+    const nativeId = 's-nat-pideck-abcd1234'
+    expect(store.uiUpdate({ projects: { 'C:/proj': { showArchived: true } }, sessions: { [nativeId]: { archived: true, archivedAt: 123, alias: '改名后的原生会话' } } })).toBe(true)
+    const st = store.uiGet()
+    expect(st.projects['C:/proj']).toMatchObject({ pinned: true, alias: '主项目', order: 2, showArchived: true })
+    expect(st.projects['../evil']).toBeUndefined()
+    expect(st.sessions['s-abc123'].archived).toBe(true)
+    expect(st.sessions[nativeId]).toMatchObject({ archived: true, archivedAt: 123, alias: '改名后的原生会话' })
+    expect(st.sessions['../bad']).toBeUndefined()
+  })
+
+  it('扫描 pi 原生 .jsonl：按已授权 cwd 过滤、解析工具结果', () => {
+    const piRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pideck-pi-'))
+    const dir = path.join(piRoot, '--C--proj--')
+    fs.mkdirSync(dir, { recursive: true })
+    const id = 'pideck-nat12345'
+    const lines = [
+      JSON.stringify({ type: 'session', version: 1, id, timestamp: '2026-01-01T00:00:00.000Z', cwd: String.raw`C:\proj` }),
+      JSON.stringify({ type: 'model_change', id: 'm1', provider: 'magpie', modelId: 'deepseek' }),
+      JSON.stringify({ type: 'message', id: 'u1', parentId: null, timestamp: '2026-01-01T00:00:01.000Z', message: { role: 'user', content: [{ type: 'text', text: '帮我看看构建' }] } }),
+      JSON.stringify({
+        type: 'message', id: 'a1', parentId: 'u1', timestamp: '2026-01-01T00:00:02.000Z',
+        message: {
+          role: 'assistant',
+          content: [
+            { type: 'thinking', thinking: '分析中' },
+            { type: 'text', text: '已检查' },
+            { type: 'toolCall', id: 'call1', name: 'read', arguments: { path: 'a.js' } },
+          ],
+          usage: { input: 10, output: 20, cost: { total: 0.001 } },
+          durationMs: 1200,
+        },
+      }),
+      JSON.stringify({ type: 'message', id: 'r1', parentId: 'a1', timestamp: '2026-01-01T00:00:03.000Z', message: { role: 'toolResult', toolCallId: 'call1', content: [{ type: 'text', text: '文件内容' }], isError: false, durationMs: 4 } }),
+    ].join('\n') + '\n'
+    fs.writeFileSync(path.join(dir, id + '.jsonl'), lines)
+    // 未授权 cwd 的会话
+    fs.writeFileSync(path.join(dir, 'pideck-unlisted1.jsonl'), JSON.stringify({ type: 'session', id: 'pideck-unlisted1', cwd: String.raw`C:\other` }) + '\n')
+
+    const local = createWorkbenchStore({ root: dir + '-store', piSessionsRoot: piRoot })
+    const list = local.nativeList([String.raw`C:\proj`])
+    expect(list).toHaveLength(1)
+    expect(list[0]).toMatchObject({ piSessionId: id, cwd: String.raw`C:\proj`, title: '帮我看看构建', messageCount: 2 })
+    expect(local.nativeList([String.raw`C:\other`]).map(x => x.piSessionId)).toEqual(['pideck-unlisted1'])
+
+    const r = local.nativeRead(id, [String.raw`C:\proj`])
+    expect(r.ok).toBe(true)
+    expect(r.session.messages).toHaveLength(2)
+    expect(r.session.messages[1].tools[0]).toMatchObject({ name: 'read', result: '文件内容', durationMs: 4 })
+    expect(r.session.config).toEqual({ model: 'magpie/deepseek' })
+    expect(local.nativeRead(id, [String.raw`C:\nope`]).ok).toBe(false)
+    expect(local.nativeRead('../evil', [String.raw`C:\proj`]).ok).toBe(false)
+
+    const ex = local.excerptFor('s-nat-' + id, { cwds: [String.raw`C:\proj`] })
+    expect(ex.ok).toBe(true)
+    expect(ex.excerpt).toContain('用户：帮我看看构建')
+    expect(ex.excerpt).toContain('助手：已检查')
+    expect(ex.excerpt).not.toContain('分析中')
+    fs.rmSync(piRoot, { recursive: true, force: true })
+    try { fs.rmSync(dir + '-store', { recursive: true, force: true }) } catch (_) {}
+  })
+
+  it('超长会话摘要有界裁剪：头 1/4 + 尾 3/4，保留完整轮次', () => {
+    const msgs = []
+    for (let i = 0; i < 60; i++) {
+      msgs.push({ role: 'user', text: `问题 ${i} ` + 'x'.repeat(100) })
+      msgs.push({ role: 'assistant', text: `回答 ${i} ` + 'y'.repeat(300) })
+    }
+    const s = session('s-long123', { messages: msgs })
+    store.save(s)
+    const ex = store.excerptFor('s-long123', { maxChars: 4000 })
+    expect(ex.ok).toBe(true)
+    expect(ex.truncated).toBe(true)
+    expect(ex.excerpt.length).toBeLessThanOrEqual(4000)
+    expect(ex.excerpt).toContain('用户：问题 0')
+    expect(ex.excerpt).toContain('回答 59')
+    expect(ex.excerpt).toContain('省略')
+  })
+})

@@ -5,6 +5,7 @@ import { savePrefsPatch } from '../storage.js'
 import {
   listSessions, getSession, updateSession, deleteSession,
   clearAllSessions, clearSessionsByMode, collectSessionImagePaths, exportMarkdown,
+  ensureMessageIds,
 } from '../sessions.js'
 
 function removePiSessionFiles(piIds) {
@@ -29,11 +30,14 @@ export function useSessionManager({
   refreshContextStats, loadTemplates, maybePrewarmRpc,
 }) {
   const historySessions = ref([])
+  // 工作台项目侧边栏需要跨分组的全部会话（不受当前 activeId 过滤）
+  const allWorkbenchSessions = ref([])
 
   function refreshSessionsKeep() {
     sessions.value = mode.value === 'quick'
       ? listSessions({ mode: 'quick', groupId: activeQuickId.value })
       : listSessions({ mode: 'workbench', groupId: activeId.value })
+    allWorkbenchSessions.value = listSessions({ mode: 'workbench' })
   }
 
   function refreshSessions() {
@@ -73,6 +77,8 @@ export function useSessionManager({
     }
     const live = runStates.get(s.id)
     currentSession.value = (live && live.session) ? live.session : s
+    // 历史消息可能没有稳定 id：首次加载补 id 并落盘，供 v-for key 与折叠态稳定
+    if (!live && ensureMessageIds(s)) updateSession(s.id, { messages: s.messages }, { touch: false })
     errorMsg.value = ''
     contextInfo.value = null
     legacyReadOnly.value = false
@@ -336,7 +342,7 @@ export function useSessionManager({
   }
 
   return {
-    historySessions, refreshSessions, refreshSessionsKeep, openHistory,
+    historySessions, allWorkbenchSessions, refreshSessions, refreshSessionsKeep, openHistory,
     loadSession, restoreLastSessionForMode, switchMode, switchHistoryMode, selectGroup, newChat,
     deleteUnreferencedImages, removeSession, renameSession, exportCurrent,
     clearQuickHistory, clearWorkbenchHistory, clearImagesOnly, clearAllConversations,

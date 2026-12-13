@@ -28,12 +28,15 @@ const getQuickApiMod = lazyShared('quick-api.cjs')
 const getWbStoreMod = lazyShared('workbench-store.cjs')
 const getMcpStoreMod = lazyShared('mcp-store.cjs')
 const getGitToolsMod = lazyShared('git-tools.cjs')
+const getWorkspaceFsMod = lazyShared('workspace-fs.cjs')
 
 const fs = require('node:fs')
 const path = require('node:path')
 const os = require('node:os')
 const { Buffer } = require('node:buffer')
 const { execFile } = require('node:child_process')
+let electronWebUtils = null
+try { electronWebUtils = require('electron').webUtils || null } catch (_) { electronWebUtils = null }
 
 if (!core || !localStoreMod) {
   const errMsg = coreErr || 'shared 模块加载失败'
@@ -54,6 +57,14 @@ if (!core || !localStoreMod) {
     listModelsAsync: () => Promise.resolve([]),
     listFilesAsync: () => Promise.resolve([]),
     readWorkspaceFile: () => Promise.resolve({ ok: false, error: 'pi-core 加载失败' }),
+    readWorkspaceImage: () => Promise.resolve({ ok: false, error: 'pi-core 加载失败' }),
+    writeWorkspaceFile: () => Promise.resolve({ ok: false, error: 'pi-core 加载失败' }),
+    createWorkspaceEntry: () => Promise.resolve({ ok: false, error: 'pi-core 加载失败' }),
+    moveWorkspaceEntry: () => Promise.resolve({ ok: false, error: 'pi-core 加载失败' }),
+    deleteWorkspaceEntry: () => Promise.resolve({ ok: false, error: 'pi-core 加载失败' }),
+    importWorkspaceFiles: () => Promise.resolve({ ok: false, error: 'pi-core 加载失败' }),
+    takeDroppedFiles: () => [],
+    listWorkspaceTree: () => Promise.resolve({ ok: false, error: 'pi-core 加载失败', entries: [] }),
     revealWorkspacePath: () => false,
     detectContextFiles: () => [], getDefaults: () => Promise.resolve({}),
     getEnvAsync: () => Promise.resolve({ ok: false, errorCode: '', error: 'pi-core 加载失败', agentDir: '', configs: [] }),
@@ -81,6 +92,7 @@ if (!core || !localStoreMod) {
     pickExecutable: () => ({ ok: false, error: 'pi-core 加载失败' }),
     clearExecutable: () => ({ ok: false, error: 'pi-core 加载失败' }),
     isWorkspaceApproved: () => false,
+    listApprovedWorkspaces: () => [],
     auditTailAsync: () => Promise.resolve([]),
     auditExportAsync: () => Promise.resolve(''),
     auditDir: () => '', auditClear: () => ({ removed: 0, failed: 0 }),
@@ -108,7 +120,15 @@ if (!core || !localStoreMod) {
     wbSave: () => false,
     wbRemove: () => null,
     wbClear: () => [],
+    wbUiStateGet: () => ({ version: 1, projects: {}, sessions: {}, updatedAt: 0 }),
+    wbUiStateUpdate: () => false,
+    wbListNativeSessions: () => [],
+    wbNativeGet: () => ({ ok: false, error: 'pi-core 加载失败' }),
+    wbBuildExcerpt: () => ({ ok: false, error: 'pi-core 加载失败' }),
     gitSummary: () => Promise.resolve({ ok: false, notGit: true }),
+    gitWorktreeList: () => Promise.resolve({ ok: false, error: 'pi-core 加载失败', worktrees: [] }),
+    gitWorktreeAdd: () => Promise.resolve({ ok: false, error: 'pi-core 加载失败' }),
+    gitWorktreeRemove: () => Promise.resolve({ ok: false, error: 'pi-core 加载失败' }),
   }
 } else {
   boot()
@@ -266,6 +286,11 @@ function boot() {
   }
 
   const CHECKPOINT_TOOLS = new Set(['edit', 'write', 'bash', 'powershell'])
+  const APPROVAL_MODES = new Set(['standard', 'auto-edit', 'yolo'])
+  function normalizeApprovalMode(v) {
+    const s = String(v || '')
+    return APPROVAL_MODES.has(s) ? s : 'standard'
+  }
   function needsCheckpoint(tool) {
     const t = tool || {}
     if ((t.list || []).some(n => CHECKPOINT_TOOLS.has(n))) return true
@@ -283,9 +308,73 @@ function boot() {
     if (t.ext || t.trust) return true
     return false
   }
+  let _gitToolsInstance = null
   function getGitTools() {
+    if (_gitToolsInstance) return _gitToolsInstance
     const mod = getGitToolsMod()
-    return mod || null
+    if (!mod) return null
+    _gitToolsInstance = mod.createGitTools ? mod.createGitTools({ auditRecord }) : mod
+    return _gitToolsInstance
+  }
+  function isPathInApprovedWorkspaces(p) {
+    const raw = typeof p === 'string' ? p.trim() : ''
+    if (!raw) return false
+    let real = ''
+    try { real = fs.realpathSync(raw) } catch (_) { return false }
+    const roots = [core.resolveCwd(''), ...getApprovedWorkspaces()]
+    for (const r of roots) {
+      if (!r) continue
+      let realRoot = ''
+      try { realRoot = fs.realpathSync(r) } catch (_) { continue }
+      if (localStoreMod.isPathWithinRoot(real, realRoot)) return true
+    }
+    return false
+  }
+  // 受控工作区读写层：审计由 Node 侧注入，删除优先走系统回收站
+  let _workspaceFsInstance = null
+  function getWorkspaceFs() {
+    if (_workspaceFsInstance) return _workspaceFsInstance
+    const mod = getWorkspaceFsMod()
+    if (!mod) return null
+    _workspaceFsInstance = mod.createWorkspaceFs({
+      auditRecord,
+      trashItem: async p => {
+        if (window.utools && typeof window.utools.shellTrashItem === 'function') {
+          return window.utools.shellTrashItem(p)
+        }
+        throw new Error('当前环境不支持系统回收站')
+      },
+    })
+    return _workspaceFsInstance
+  }
+  // 导入来源：必须是本机已授权文件、临时图片或当前工作区内文件
+  function resolveWorkspaceImportSources(srcPaths, safeCwd) {
+    if (!Array.isArray(srcPaths)) return []
+    const st = getStore()
+    let realImgDir = ''
+    try { if (st.imageDir && fs.existsSync(st.imageDir)) realImgDir = fs.realpathSync(st.imageDir) } catch (_) {}
+    const roots = [core.resolveCwd(''), ...getApprovedWorkspaces(), safeCwd].filter(Boolean)
+    const realRoots = []
+    for (const r of roots) {
+      try { realRoots.push(fs.realpathSync(r)) } catch (_) {}
+    }
+    const approved = getApprovedFilesSet()
+    const dropped = droppedApprovedSet()
+    const out = []
+    for (const raw of srcPaths) {
+      if (typeof raw !== 'string' || !raw.trim()) continue
+      let real = ''
+      try {
+        real = fs.realpathSync(raw.trim())
+        if (!fs.statSync(real).isFile()) continue
+      } catch (_) { continue }
+      const ok = approved.has(real) || dropped.has(real) ||
+        realRoots.some(r => localStoreMod.isPathWithinRoot(real, r)) ||
+        (realImgDir && localStoreMod.isPathWithinRoot(real, realImgDir))
+      if (ok) out.push(real)
+      if (out.length >= 200) break
+    }
+    return out
   }
   // 快照中的 ref 只允许 7-64 位十六进制（兼容 SHA-1 / SHA-256 仓库），防止渲染层传入 git 选项
   function sanitizeSnapshot(snap) {
@@ -571,6 +660,52 @@ function boot() {
     if (added.length) persistApprovedFiles(added)
     return added
   }
+  // 拖拽导入：只接受真实 OS 拖入事件（webUtils 取真实路径），授权仅保留 5 分钟且不写入持久白名单
+  const droppedFiles = []
+  const droppedApproved = new Map()
+  const DROPPED_TTL_MS = 5 * 60 * 1000
+  function droppedApprovedSet() {
+    const now = Date.now()
+    for (const [p, exp] of droppedApproved) if (exp <= now) droppedApproved.delete(p)
+    return new Set(droppedApproved.keys())
+  }
+  function bindWorkspaceDrop() {
+    if (window.__pideckWorkspaceDropBound) return
+    window.__pideckWorkspaceDropBound = true
+    window.addEventListener('drop', ev => {
+      const t = ev.target
+      if (!t || typeof t.closest !== 'function' || !t.closest('[data-pideck-workspace-drop]')) return
+      const dt = ev.dataTransfer
+      if (!dt || !dt.files || !dt.files.length) return
+      // 无论能否取到路径都阻止默认导航；目录/无路径文件由页面给出提示
+      ev.preventDefault()
+      const raw = []
+      for (const f of dt.files) {
+        let p = ''
+        try {
+          p = (electronWebUtils && typeof electronWebUtils.getPathForFile === 'function')
+            ? electronWebUtils.getPathForFile(f)
+            : ((f && f.path) || '')
+        } catch (_) {}
+        if (p) raw.push(p)
+      }
+      if (!raw.length) return
+      const added = []
+      const exp = Date.now() + DROPPED_TTL_MS
+      for (const p of raw) {
+        try {
+          const real = fs.realpathSync(p.trim())
+          if (!fs.statSync(real).isFile()) continue
+          droppedApproved.set(real, exp)
+          added.push(real)
+        } catch (_) {}
+      }
+      if (!added.length) return
+      droppedFiles.push(...added)
+      try { document.dispatchEvent(new Event('pideck:workspace-drop')) } catch (_) {}
+    }, true)
+  }
+  bindWorkspaceDrop()
   function recordEnterApprovedFiles(action) {
     if (!action || typeof action !== 'object') return
     if (action.type === 'files' && Array.isArray(action.payload)) {
@@ -876,7 +1011,7 @@ function boot() {
       // 审批门扩展缺失时拒绝带写 / 命令 / MCP 权限的运行，避免无门禁执行（先于附件落盘等副作用）
       if (needsApprovalGate(nextTool) && !getApprovalExtensionPath()) throw new Error(APPROVAL_GATE_MISSING)
       const safeFiles = resolveAllowedRunFiles(o.files, safeCwd)
-      return getRunner().run({ ...o, cwd: safeCwd, files: safeFiles, tool: nextTool, extensions }, handlers)
+      return getRunner().run({ ...o, cwd: safeCwd, files: safeFiles, tool: nextTool, extensions, approvalMode: normalizeApprovalMode(o.approvalMode) }, handlers)
     },
     cancel: () => (_runnerInstance ? _runnerInstance.cancel() : false),
     cancelRun: id => (_runnerInstance ? _runnerInstance.cancel(id) : false),
@@ -981,7 +1116,13 @@ function boot() {
       const f = (flags && typeof flags === 'object') ? flags : {}
       const sid = typeof f.sessionId === 'string' && core.PI_SESSION_ID_RE.test(f.sessionId) ? f.sessionId : ''
       if (!sid) return Promise.reject(new Error('会话 ID 无效'))
-      const ALLOWED = new Set(['get_session_stats', 'compact', 'get_fork_messages', 'fork', 'clone', 'steer', 'follow_up', 'abort', 'set_session_name', 'get_state'])
+      const ALLOWED = new Set([
+        'get_session_stats', 'compact', 'get_fork_messages', 'fork', 'clone', 'steer',
+        'follow_up', 'abort', 'set_session_name', 'get_state',
+        // 只读树分支命令。Shell 不在此直连：! 命令改为普通消息交给 pi 的 bash 工具，
+        // 由审批门逐次确认，避免 preload 暴露任意命令执行通道（uTools 审核 2.2）。
+        'get_tree', 'navigate_tree',
+      ])
       const type = String(command || '')
       if (!ALLOWED.has(type)) return Promise.reject(new Error('不支持的 RPC 命令'))
       const a = (args && typeof args === 'object') ? args : {}
@@ -990,6 +1131,12 @@ function boot() {
         const entryId = typeof a.entryId === 'string' ? a.entryId.trim() : ''
         if (!entryId || entryId.length > 128 || /[\r\n\0]/.test(entryId)) return Promise.reject(new Error('entryId 无效'))
         cmd.entryId = entryId
+      }
+      if (type === 'navigate_tree') {
+        const target = typeof a.entryId === 'string' ? a.entryId.trim()
+          : (typeof a.targetId === 'string' ? a.targetId.trim() : '')
+        if (!target || target.length > 128 || /[\r\n\0]/.test(target)) return Promise.reject(new Error('分支目标无效'))
+        cmd.entryId = target
       }
       if (type === 'compact' && typeof a.customInstructions === 'string' && a.customInstructions.trim()) {
         cmd.customInstructions = a.customInstructions.trim().slice(0, 2000)
@@ -1003,7 +1150,7 @@ function boot() {
       const tool = (f.tool && typeof f.tool === 'object')
         ? { ...f.tool, skillPaths: filterAllowedSkillPaths(f.tool.skillPaths, safeCwd) }
         : undefined
-      const safeFlags = core.applyLeanSystemPrompt({ tool, sessionId: sid, systemPrompt: '', extensions: workbenchExtensions(tool) })
+      const safeFlags = core.applyLeanSystemPrompt({ tool, sessionId: sid, systemPrompt: '', extensions: workbenchExtensions(tool), approvalMode: normalizeApprovalMode(f.approvalMode) })
       // 与 run() / prewarmRpc() 一致：需要审批的权限已开启而审批门扩展缺失时，不以该权限拉起 RPC 进程
       if (needsApprovalGate(tool) && !getApprovalExtensionPath()) return Promise.reject(new Error(APPROVAL_GATE_MISSING))
       const eng = getRpcEngine()
@@ -1023,6 +1170,7 @@ function boot() {
     pickExecutable,
     clearExecutable,
     isWorkspaceApproved,
+    listApprovedWorkspaces: () => getApprovedWorkspaces(),
     listSkillsAsync: cwd => {
       const safe = resolveAllowedWorkspaceCwd(cwd, { allowEmpty: true })
       if (safe === null) return Promise.resolve([])
@@ -1049,22 +1197,79 @@ function boot() {
       if (!safe) return Promise.resolve([])
       return core.listFilesAsync(safe, query)
     },
-    // 工作区文件快捷预览：只读当前已授权工作区内的文本文件，大小受限且拒绝二进制
+    // 工作区文件：只读预览 + 受控编辑/增删移/导入（所有写操作审计，路径限制在已授权工作区）
     readWorkspaceFile: (cwd, rel) => {
       const safeCwd = resolveAllowedWorkspaceCwd(cwd)
       if (!safeCwd) return Promise.resolve({ ok: false, error: '工作目录尚未授权' })
-      const target = localStoreMod.resolveWithinRoot(safeCwd, rel)
-      if (!target) return Promise.resolve({ ok: false, error: '文件不在当前工作区内' })
+      const wfs = getWorkspaceFs()
+      if (!wfs) return Promise.resolve({ ok: false, error: '工作区模块加载失败' })
+      try { return Promise.resolve(wfs.readWorkspaceFile(safeCwd, rel)) }
+      catch (e) { return Promise.resolve({ ok: false, error: String((e && e.message) || e) }) }
+    },
+    readWorkspaceImage: (cwd, rel) => {
+      const safeCwd = resolveAllowedWorkspaceCwd(cwd)
+      if (!safeCwd) return Promise.resolve({ ok: false, error: '工作目录尚未授权' })
+      const wfs = getWorkspaceFs()
+      if (!wfs) return Promise.resolve({ ok: false, error: '工作区模块加载失败' })
+      try { return Promise.resolve(wfs.readWorkspaceImage(safeCwd, rel)) }
+      catch (e) { return Promise.resolve({ ok: false, error: String((e && e.message) || e) }) }
+    },
+    writeWorkspaceFile: (cwd, rel, input) => {
+      const safeCwd = resolveAllowedWorkspaceCwd(cwd)
+      if (!safeCwd) return Promise.resolve({ ok: false, error: '工作目录尚未授权' })
+      const wfs = getWorkspaceFs()
+      if (!wfs) return Promise.resolve({ ok: false, error: '工作区模块加载失败' })
+      try { return Promise.resolve(wfs.writeWorkspaceFile(safeCwd, rel, input || {})) }
+      catch (e) { return Promise.resolve({ ok: false, error: String((e && e.message) || e) }) }
+    },
+    createWorkspaceEntry: (cwd, rel, input) => {
+      const safeCwd = resolveAllowedWorkspaceCwd(cwd)
+      if (!safeCwd) return Promise.resolve({ ok: false, error: '工作目录尚未授权' })
+      const wfs = getWorkspaceFs()
+      if (!wfs) return Promise.resolve({ ok: false, error: '工作区模块加载失败' })
+      try { return Promise.resolve(wfs.createWorkspaceEntry(safeCwd, rel, input || {})) }
+      catch (e) { return Promise.resolve({ ok: false, error: String((e && e.message) || e) }) }
+    },
+    moveWorkspaceEntry: (cwd, fromRel, toRel) => {
+      const safeCwd = resolveAllowedWorkspaceCwd(cwd)
+      if (!safeCwd) return Promise.resolve({ ok: false, error: '工作目录尚未授权' })
+      const wfs = getWorkspaceFs()
+      if (!wfs) return Promise.resolve({ ok: false, error: '工作区模块加载失败' })
+      try { return Promise.resolve(wfs.moveWorkspaceEntry(safeCwd, fromRel, toRel)) }
+      catch (e) { return Promise.resolve({ ok: false, error: String((e && e.message) || e) }) }
+    },
+    deleteWorkspaceEntry: (cwd, rel, input) => {
+      const safeCwd = resolveAllowedWorkspaceCwd(cwd)
+      if (!safeCwd) return Promise.resolve({ ok: false, error: '工作目录尚未授权' })
+      const wfs = getWorkspaceFs()
+      if (!wfs) return Promise.resolve({ ok: false, error: '工作区模块加载失败' })
+      try { return Promise.resolve(wfs.deleteWorkspaceEntry(safeCwd, rel, input || {})) }
+      catch (e) { return Promise.resolve({ ok: false, error: String((e && e.message) || e) }) }
+    },
+    importWorkspaceFiles: (cwd, dirRel, srcPaths, opts) => {
+      const safeCwd = resolveAllowedWorkspaceCwd(cwd)
+      if (!safeCwd) return Promise.resolve({ ok: false, error: '工作目录尚未授权' })
+      const wfs = getWorkspaceFs()
+      if (!wfs) return Promise.resolve({ ok: false, error: '工作区模块加载失败' })
       try {
-        const st = fs.statSync(target)
-        if (!st.isFile()) return Promise.resolve({ ok: false, error: '仅支持预览文件' })
-        if (st.size > 512 * 1024) return Promise.resolve({ ok: false, error: '文件超过 512KB，请在文件夹中打开' })
-        const buf = fs.readFileSync(target)
-        if (buf.includes(0)) return Promise.resolve({ ok: false, error: '二进制文件不支持预览' })
-        return Promise.resolve({ ok: true, path: String(rel || ''), size: st.size, text: buf.toString('utf8') })
-      } catch (e) {
-        return Promise.resolve({ ok: false, error: String((e && e.message) || e) })
-      }
+        const safeSources = resolveWorkspaceImportSources(srcPaths, safeCwd)
+        if (!safeSources.length) return Promise.resolve({ ok: false, error: '没有已授权的导入源文件' })
+        return Promise.resolve(wfs.importWorkspaceFiles(safeCwd, dirRel, safeSources, opts || {}))
+          .catch(e => ({ ok: false, error: String((e && e.message) || e) }))
+      } catch (e) { return Promise.resolve({ ok: false, error: String((e && e.message) || e) }) }
+    },
+    listWorkspaceTree: (cwd, opts) => {
+      const safeCwd = resolveAllowedWorkspaceCwd(cwd)
+      if (!safeCwd) return Promise.resolve({ ok: false, error: '工作目录尚未授权', entries: [] })
+      const wfs = getWorkspaceFs()
+      if (!wfs) return Promise.resolve({ ok: false, error: '工作区模块加载失败', entries: [] })
+      try { return Promise.resolve(wfs.listWorkspaceTree(safeCwd, opts || {})) }
+      catch (e) { return Promise.resolve({ ok: false, error: String((e && e.message) || e), entries: [] }) }
+    },
+    takeDroppedFiles: () => {
+      const out = droppedFiles.slice()
+      droppedFiles.length = 0
+      return out
     },
     // 在工作区根目录或文件所在文件夹中定位：目录打开，文件只做文件夹定位
     revealWorkspacePath: (cwd, rel) => {
@@ -1345,6 +1550,44 @@ function boot() {
       }
       return r ? r.sessions : []
     },
+    // 工作台 UI 状态 / pi 原生 .jsonl 互通（全部限已授权工作区，不写同步库）
+    wbUiStateGet: () => { const s = getWbStore(); return s && s.uiGet ? s.uiGet() : { version: 1, projects: {}, sessions: {}, updatedAt: 0 } },
+    wbUiStateUpdate: patch => { const s = getWbStore(); return s && s.uiUpdate ? s.uiUpdate(patch) : false },
+    wbListNativeSessions: cwds => {
+      const s = getWbStore()
+      if (!s || !s.nativeList) return []
+      const safe = []
+      for (const cwd of (Array.isArray(cwds) ? cwds : [])) {
+        const ok = resolveAllowedWorkspaceCwd(cwd)
+        if (ok) safe.push(ok)
+      }
+      if (!safe.length) return []
+      try { return s.nativeList(safe) } catch (_) { return [] }
+    },
+    wbNativeGet: (piSessionId, cwds) => {
+      const s = getWbStore()
+      if (!s || !s.nativeRead) return { ok: false, error: '工作台存储模块加载失败' }
+      const safe = []
+      for (const cwd of (Array.isArray(cwds) ? cwds : [])) {
+        const ok = resolveAllowedWorkspaceCwd(cwd)
+        if (ok) safe.push(ok)
+      }
+      if (!safe.length) return { ok: false, error: '工作目录尚未授权' }
+      try { return s.nativeRead(piSessionId, safe) } catch (e) { return { ok: false, error: String((e && e.message) || e) } }
+    },
+    wbBuildExcerpt: (id, opts) => {
+      const s = getWbStore()
+      if (!s || !s.excerptFor) return { ok: false, error: '工作台存储模块加载失败' }
+      const o = (opts && typeof opts === 'object') ? { ...opts } : {}
+      const safe = []
+      for (const cwd of (Array.isArray(o.cwds) ? o.cwds : [])) {
+        const ok = resolveAllowedWorkspaceCwd(cwd)
+        if (ok) safe.push(ok)
+      }
+      o.cwds = safe
+      if (typeof o.maxChars === 'number') o.maxChars = Math.max(1000, Math.min(16000, o.maxChars))
+      try { return s.excerptFor(id, o) } catch (e) { return { ok: false, error: String((e && e.message) || e) } }
+    },
     // Git 快照 / 本轮 diff（只读，不提供回滚；仅 Git 仓库）
     gitSummary: (cwd, snap) => {
       const safe = resolveAllowedWorkspaceCwd(cwd)
@@ -1353,6 +1596,35 @@ function boot() {
       if (!g || !g.summaryAsync) return Promise.resolve({ ok: false, error: 'git 模块加载失败' })
       return Promise.resolve()
         .then(() => g.summaryAsync(safe, sanitizeSnapshot(snap)))
+        .catch(e => ({ ok: false, error: String((e && e.message) || e) }))
+    },
+    // Git Worktree：Add 的目标父目录必须已通过原生 pickFolder 授权；Remove 的目标须在已授权根内
+    gitWorktreeList: cwd => {
+      const safe = resolveAllowedWorkspaceCwd(cwd)
+      if (!safe) return Promise.resolve({ ok: false, error: '工作目录尚未授权', worktrees: [] })
+      const g = getGitTools()
+      if (!g || !g.worktreeListAsync) return Promise.resolve({ ok: false, error: 'git 模块加载失败', worktrees: [] })
+      return g.worktreeListAsync(safe).catch(e => ({ ok: false, error: String((e && e.message) || e), worktrees: [] }))
+    },
+    gitWorktreeAdd: (cwd, parentDir, branch, opts) => {
+      const safe = resolveAllowedWorkspaceCwd(cwd)
+      if (!safe) return Promise.resolve({ ok: false, error: '工作目录尚未授权' })
+      const parent = resolveAllowedWorkspaceCwd(parentDir)
+      if (!parent) return Promise.resolve({ ok: false, error: '目标父目录尚未通过原生选择器授权' })
+      const g = getGitTools()
+      if (!g || !g.worktreeAddAsync) return Promise.resolve({ ok: false, error: 'git 模块加载失败' })
+      const o = (opts && typeof opts === 'object') ? { createBranch: opts.createBranch === true } : {}
+      return g.worktreeAddAsync(safe, parent, branch, o)
+        .catch(e => ({ ok: false, error: String((e && e.message) || e) }))
+    },
+    gitWorktreeRemove: (cwd, targetPath, opts) => {
+      const safe = resolveAllowedWorkspaceCwd(cwd)
+      if (!safe) return Promise.resolve({ ok: false, error: '工作目录尚未授权' })
+      if (!isPathInApprovedWorkspaces(targetPath)) return Promise.resolve({ ok: false, error: 'Worktree 路径不在已授权工作区' })
+      const g = getGitTools()
+      if (!g || !g.worktreeRemoveAsync) return Promise.resolve({ ok: false, error: 'git 模块加载失败' })
+      const o = (opts && typeof opts === 'object') ? { force: opts.force === true } : {}
+      return g.worktreeRemoveAsync(safe, targetPath, o)
         .catch(e => ({ ok: false, error: String((e && e.message) || e) }))
     },
     // RPC 引擎与配置（setConfig 仅接受引擎偏好，路径只能经 pickExecutable/clearExecutable 变更）
@@ -1372,8 +1644,8 @@ function boot() {
       const eng = getRpcEngine()
       if (!eng) return Promise.resolve(false)
       const safeFlags = (flags && typeof flags === 'object' && flags.tool && typeof flags.tool === 'object')
-        ? { ...flags, tool: { ...flags.tool, skillPaths: filterAllowedSkillPaths(flags.tool.skillPaths, safeCwd) } }
-        : { ...(flags || {}) }
+        ? { ...flags, approvalMode: normalizeApprovalMode(flags.approvalMode), tool: { ...flags.tool, skillPaths: filterAllowedSkillPaths(flags.tool.skillPaths, safeCwd) } }
+        : { ...(flags || {}), approvalMode: normalizeApprovalMode(flags && flags.approvalMode) }
       safeFlags.extensions = workbenchExtensions(safeFlags.tool)
       // 审批门扩展缺失时不预热需要审批的权限（随后的 run() 会给出明确错误）
       if (needsApprovalGate(safeFlags.tool) && !getApprovalExtensionPath()) return Promise.resolve(false)
@@ -1388,8 +1660,8 @@ function boot() {
       if (!safeCwd) return null
       const eng = getRpcEngine.peek() || getRpcEngine()
       const safeFlags = (flags && typeof flags === 'object' && flags.tool && typeof flags.tool === 'object')
-        ? { ...flags, tool: { ...flags.tool, skillPaths: filterAllowedSkillPaths(flags.tool.skillPaths, safeCwd) } }
-        : { ...(flags || {}) }
+        ? { ...flags, approvalMode: normalizeApprovalMode(flags.approvalMode), tool: { ...flags.tool, skillPaths: filterAllowedSkillPaths(flags.tool.skillPaths, safeCwd) } }
+        : { ...(flags || {}), approvalMode: normalizeApprovalMode(flags && flags.approvalMode) }
       safeFlags.extensions = workbenchExtensions(safeFlags.tool)
       return (eng && eng.getCachedDefaults) ? eng.getCachedDefaults(safeCwd, core.applyLeanSystemPrompt(safeFlags)) : null
     },

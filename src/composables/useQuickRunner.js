@@ -1,7 +1,7 @@
 // 快速模式运行调度：OpenAI 兼容流式对话、翻译与生图
 import { ref, computed } from 'vue'
 import { resolveQuickModel } from '../quick/groups.js'
-import { createSession, updateSession, listSessions, collectSessionImagePaths, titleFromText } from '../sessions.js'
+import { createSession, updateSession, listSessions, collectSessionImagePaths, titleFromText, newMsgId } from '../sessions.js'
 
 export function useQuickRunner({
   activeQuickGroup, currentSession, sessions, runStates,
@@ -178,7 +178,7 @@ export function useQuickRunner({
   async function runQuickImage(g, session, prompt) {
     if (runStates.has(session.id)) return
     errorMsg.value = ''
-    session.messages.push({ role: 'assistant', text: '', images: [], error: '', aborted: false, pending: true })
+    session.messages.push({ id: newMsgId('a'), role: 'assistant', text: '', images: [], error: '', aborted: false, pending: true })
     // 从响应式数组/Map 取回 Proxy 引用，避免绕过响应式更新及 runStates.get === state 恒为 false
     const assistant = session.messages[session.messages.length - 1]
     const requestId = 'img-' + session.id + '-' + Date.now().toString(36)
@@ -231,7 +231,7 @@ export function useQuickRunner({
     if (!ready.ok) { failQuickReady(ready.error); return }
     const provider = ready.provider
     const session = ensureQuickSession(g)
-    session.messages.push({ role: 'user', text: prompt })
+    session.messages.push({ id: newMsgId('u'), role: 'user', text: prompt })
     if (session.title === '新对话') session.title = titleFromText(prompt)
     updateSession(session.id, {
       config: { providerId: providerIdFor(g), imageModel: resolveQuickModel(g, provider) },
@@ -282,11 +282,11 @@ export function useQuickRunner({
       const session = ensureQuickSession(g)
       if (runStates.has(session.id)) return
       session.messages.push({
-        role: 'user', text: userText || '(图片)',
+        id: newMsgId('u'), role: 'user', text: userText || '(图片)',
         ...(imagePaths.length ? { imageCount: imagePaths.length, imagePaths } : {}),
       })
       if (session.title === '新对话') session.title = titleFromText(userText || '图片')
-      session.messages.push({ role: 'assistant', text: '', thinking: '', tools: [], error: '', aborted: false })
+      session.messages.push({ id: newMsgId('a'), role: 'assistant', text: '', thinking: '', tools: [], error: '', aborted: false })
       updateSession(session.id, {
         config: { providerId: providerIdFor(g), model: resolveQuickModel(g, provider) },
         messages: session.messages,
@@ -337,7 +337,7 @@ export function useQuickRunner({
       }
       if (runStates.has(session.id)) return
       const removed = session.messages.splice(userIdx + 1)
-      session.messages.push({ role: 'assistant', text: '', thinking: '', tools: [], error: '', aborted: false })
+      session.messages.push({ id: newMsgId('a'), role: 'assistant', text: '', thinking: '', tools: [], error: '', aborted: false })
       updateSession(session.id, { messages: session.messages })
       deleteUnreferencedImages(collectSessionImagePaths({ messages: removed }))
       dispatchQuickChat(session, g, buildQuickApiMessages(g, session, userText, dataUrls))

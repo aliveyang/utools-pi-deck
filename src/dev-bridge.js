@@ -99,6 +99,7 @@ window.piBridge = {
   pickExecutable: () => ({ ok: false, error: 'dev 预览不支持选择可执行文件，请在 uTools 中使用' }),
   clearExecutable: () => ({ ok: false, error: 'dev 预览不支持修改路径配置，请在 uTools 中使用' }),
   isWorkspaceApproved: () => true,
+  listApprovedWorkspaces: () => [],
   listSkillsAsync: async cwd => {
     try { return await fetch(BASE + '/skills?cwd=' + encodeURIComponent(cwd || '')).then(r => r.json()) }
     catch (_) { return [] }
@@ -113,6 +114,14 @@ window.piBridge = {
     catch (_) { return [] }
   },
   readWorkspaceFile: () => Promise.resolve({ ok: false, error: '浏览器预览不支持文件预览' }),
+  readWorkspaceImage: () => Promise.resolve({ ok: false, error: '浏览器预览不支持图片预览' }),
+  writeWorkspaceFile: () => Promise.resolve({ ok: false, error: '浏览器预览不支持写入工作区文件' }),
+  createWorkspaceEntry: () => Promise.resolve({ ok: false, error: '浏览器预览不支持修改工作区' }),
+  moveWorkspaceEntry: () => Promise.resolve({ ok: false, error: '浏览器预览不支持修改工作区' }),
+  deleteWorkspaceEntry: () => Promise.resolve({ ok: false, error: '浏览器预览不支持修改工作区' }),
+  importWorkspaceFiles: () => Promise.resolve({ ok: false, error: '浏览器预览不支持导入文件' }),
+  takeDroppedFiles: () => [],
+  listWorkspaceTree: () => Promise.resolve({ ok: false, error: '浏览器预览不支持目录树', entries: [] }),
   revealWorkspacePath: () => false,
   detectContextFiles: cwd => syncGet('/context?cwd=' + encodeURIComponent(cwd || '')) || [],
   getDefaults: async cwd => {
@@ -272,5 +281,25 @@ window.piBridge = {
       return Object.values(m)
     } catch (_) { return [] }
   },
+  wbUiStateGet: () => {
+    try { return JSON.parse(localStorage.getItem('pideck.wb.ui.dev') || '{"version":1,"projects":{},"sessions":{},"updatedAt":0}') }
+    catch (_) { return { version: 1, projects: {}, sessions: {}, updatedAt: 0 } }
+  },
+  wbUiStateUpdate: patch => {
+    try {
+      const cur = window.piBridge.wbUiStateGet()
+      const next = { ...cur, projects: { ...(cur.projects || {}) }, sessions: { ...(cur.sessions || {}) }, updatedAt: Date.now() }
+      for (const [k, v] of Object.entries((patch && patch.projects) || {})) next.projects[k] = { ...(next.projects[k] || {}), ...v }
+      for (const [k, v] of Object.entries((patch && patch.sessions) || {})) next.sessions[k] = { ...(next.sessions[k] || {}), ...v }
+      localStorage.setItem('pideck.wb.ui.dev', JSON.stringify(next))
+      return true
+    } catch (_) { return false }
+  },
+  wbListNativeSessions: () => [],
+  wbNativeGet: () => ({ ok: false, error: 'dev 预览不支持 pi 原生会话' }),
+  wbBuildExcerpt: () => ({ ok: false, error: 'dev 预览不支持会话引用' }),
   gitSummary: () => Promise.resolve({ ok: false, notGit: true }),
+  gitWorktreeList: () => Promise.resolve({ ok: false, notGit: true, worktrees: [] }),
+  gitWorktreeAdd: () => Promise.resolve({ ok: false, error: 'dev 预览不支持 Worktree 管理' }),
+  gitWorktreeRemove: () => Promise.resolve({ ok: false, error: 'dev 预览不支持 Worktree 管理' }),
 }

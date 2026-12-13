@@ -177,6 +177,24 @@ export function fitSessionBudget(session, maxBytes = MAX_SESSION_BYTES) {
 
 function itemKey(id) { return ITEM_PREFIX + id }
 
+let _msgSeq = 0
+// 稳定消息 key：无 id 的历史消息在首次加载时补一个并落盘，流式更新不再按索引重建组件
+export function newMsgId(prefix) {
+  return `${prefix || 'm'}-${Date.now().toString(36)}-${(++_msgSeq).toString(36)}`
+}
+
+export function ensureMessageIds(session) {
+  if (!session || !Array.isArray(session.messages)) return false
+  let changed = false
+  for (let i = 0; i < session.messages.length; i++) {
+    const m = session.messages[i]
+    if (!m || typeof m !== 'object' || m.id) continue
+    m.id = newMsgId(m.role === 'user' ? 'u' : 'a')
+    changed = true
+  }
+  return changed
+}
+
 function stripMessages(s) {
   return {
     id: s.id, groupId: s.groupId, config: s.config || {}, title: s.title || '新对话',
@@ -184,6 +202,7 @@ function stripMessages(s) {
     kind: s.kind || '',
     piSessionId: s.piSessionId || '',
     imagePaths: collectSessionImagePaths(s),
+    messageCount: Array.isArray(s.messages) ? s.messages.length : 0,
     usage: s.usage || null,
     createdAt: s.createdAt || 0, updatedAt: s.updatedAt || 0,
   }
@@ -326,10 +345,11 @@ export function createSession(groupId, config, opts) {
   return session
 }
 
-export function updateSession(id, patch) {
+export function updateSession(id, patch, opts) {
   const cur = getSession(id)
   if (!cur) return null
-  const merged = { ...cur, ...patch, updatedAt: Date.now() }
+  const touch = !(opts && opts.touch === false)
+  const merged = { ...cur, ...patch, updatedAt: touch ? Date.now() : (cur.updatedAt || Date.now()) }
   const mode = merged.mode === 'quick' ? 'quick' : 'workbench'
   const next = mode === 'quick' ? fitSessionBudget(stripImageDataUrls(merged)) : merged
   const bridge = wbBridge()
@@ -352,6 +372,7 @@ export function updateSession(id, patch) {
       kind: next.kind || '',
       piSessionId: next.piSessionId,
       imagePaths: collectSessionImagePaths(next),
+      messageCount: Array.isArray(next.messages) ? next.messages.length : 0,
     })
   }
   return next
@@ -444,6 +465,26 @@ export function clearSessionsByMode(mode) {
 export function titleFromText(text) {
   const clean = String(text || '').replace(/\s+/g, ' ').trim()
   return clean ? clean.slice(0, 24) + (clean.length > 24 ? '…' : '') : '新对话'
+}
+
+// 分叉/副本标题：追加 4 位十六进制后缀，并避免与现有标题重复
+export function branchTitle(base, taken, rng) {
+  const clean = String(base || '').replace(/(?: · [0-9a-f]{4})+$/, '').trim() || '工作台会话'
+  const set = taken instanceof Set ? taken : new Set(taken || [])
+  const rand = typeof rng === 'function' ? rng : Math.random
+  for (let i = 0; i < 64; i++) {
+    const hex = Math.floor(rand() * 0x10000).toString(16).padStart(4, '0').slice(-4)
+    const title = clean + ' · ' + hex
+    if (!set.has(title)) return title
+  }
+  return clean + ' · ' + Date.now().toString(16).slice(-4)
+}
+
+// 标题后缀拆分：保证省略号只作用于正文，4 位后缀不被截断
+export function splitTitleSuffix(title) {
+  const raw = String(title || '')
+  const m = /^(.*?)( · [0-9a-f]{4})$/.exec(raw)
+  return m ? { body: m[1], suffix: m[2] } : { body: raw, suffix: '' }
 }
 
 export function relTime(ts) {

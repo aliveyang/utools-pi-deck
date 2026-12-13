@@ -282,9 +282,11 @@ function createRunner(deps = {}) {
       const { node } = core.resolvePi()
       const args = core.buildArgs(safeOpts)
       const subTools = core.subagentToolsFor ? core.subagentToolsFor(safeOpts.tool).join(',') : ''
+      // JSON fallback 与 RPC 使用同一审批策略，避免附件运行被静默降级为 standard
+      const approvalMode = ['standard', 'auto-edit', 'yolo'].includes(safeOpts.approvalMode) ? safeOpts.approvalMode : 'standard'
       child = spawn(node, args, {
         cwd: core.effectiveCwd(safeOpts.cwd),
-        env: { ...process.env, PIDECK_SUBAGENT_TOOLS: subTools },
+        env: { ...process.env, PIDECK_SUBAGENT_TOOLS: subTools, PIDECK_APPROVAL_MODE: approvalMode },
         windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
       })

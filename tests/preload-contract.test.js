@@ -449,6 +449,15 @@ describe('preload.js 安全边界契约', () => {
     expect(captured.extensions).toEqual([])
   })
 
+  it('workbenchCommand 不提供 bash 直连通道（上架 2.2 合规）', async () => {
+    const ws = join(root, 'ws-shell')
+    mkdirSync(ws, { recursive: true })
+    const bridge = loadPreloadWithMocks({ localRoot, tempRoot, dialogQueue: [[ws]] })
+    expect(bridge.pickFolder()).toBeTruthy()
+    await expect(bridge.workbenchCommand(ws, { sessionId: 'pideck-abcd1234', tool: { list: ['bash'] } }, 'bash', { command: 'echo hi' }))
+      .rejects.toThrow('不支持的 RPC 命令')
+  })
+
   it('审批门扩展存在时随运行参数加载并位于扩展列表首位', () => {
     const ws = join(root, 'ws-gate-ok')
     mkdirSync(ws, { recursive: true })

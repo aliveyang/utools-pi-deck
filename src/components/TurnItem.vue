@@ -3,8 +3,14 @@
 import { ref, computed, watch, onUnmounted } from 'vue'
 import { formatText } from '../format.js'
 import { extractSubagents } from '../utils.js'
+import {
+  stripAnsi, toolInputPreview, extractScalarFields, extractWrittenFiles,
+  formatUsageLine, toolState,
+} from '../tool-format.js'
 import Icon from './Icon.vue'
 import SubagentCard from './SubagentCard.vue'
+import DiffView from './DiffView.vue'
+import ToolClock from './ToolClock.vue'
 
 const props = defineProps({
   msg: { type: Object, required: true },
@@ -15,11 +21,13 @@ const props = defineProps({
   canEdit: { type: Boolean, default: false },
 })
 
-const emit = defineEmits(['copy', 'link', 'preview', 'regenerate', 'copyImage', 'saveImage', 'edit', 'cancelSubagent'])
+const emit = defineEmits([
+  'copy', 'link', 'preview', 'regenerate', 'copyImage', 'saveImage',
+  'edit', 'fork', 'openFile', 'cancelSubagent', 'analyze',
+])
 
 const thinkManualOpen = ref(null)
-const toolsOpen = ref(false)
-const gitOpen = ref(false)
+const gitOpen = ref(null)
 const toolExpandedMap = ref({})
 const brokenImageMap = ref({})
 const brokenGenMap = ref({})
@@ -74,17 +82,19 @@ async function resolveLocalImages() {
   }
 }
 
-watch(() => props.msg, () => {
+function resetFoldState() {
   thinkManualOpen.value = null
-  toolsOpen.value = false
-  gitOpen.value = false
+  gitOpen.value = null
   toolExpandedMap.value = {}
   brokenImageMap.value = {}
   brokenGenMap.value = {}
   resolvedImages.value = {}
   pendingImages.value = {}
   resolveLocalImages()
-}, { immediate: true })
+}
+
+// 关键：仅监听稳定 msg.id，流式更新 chunck 时不重置用户已展开的 Diff 与工具卡片
+watch(() => props.msg && props.msg.id, resetFoldState, { immediate: true })
 
 onUnmounted(() => { ++imgReadSeq })
 
@@ -97,18 +107,51 @@ const thinkOpen = computed(() => {
   return props.running && props.isLast
 })
 
+const writtenFiles = computed(() => extractWrittenFiles(props.msg.tools))
+
+const changeFiles = computed(() => {
+  const g = props.msg && props.msg.gitChanges
+  return (g && Array.isArray(g.files)) ? g.files : []
+})
+
+const showChangeBlock = computed(() => !!changeFiles.value.length)
+
+const changeOpen = computed(() => {
+  if (gitOpen.value !== null) return gitOpen.value
+  return changeFiles.value.length <= 2
+})
+
 function toggleThink() {
   thinkManualOpen.value = !thinkOpen.value
 }
-function toggleTools() {
-  toolsOpen.value = !toolsOpen.value
+function toggleChange() {
+  gitOpen.value = !changeOpen.value
+}
+function toggleTool(t, k) {
+  const key = t.id || k
+  toolExpandedMap.value = { ...toolExpandedMap.value, [key]: !toolExpandedMap.value[key] }
 }
 function toolExpanded(t, k) {
   return !!toolExpandedMap.value[t.id || k]
 }
-function toggleTool(t, k) {
-  const key = t.id || k
-  toolExpandedMap.value[key] = !toolExpandedMap.value[key]
+
+function formatResult(result) {
+  if (result === undefined || result === null) return ''
+  if (typeof result === 'string') return stripAnsi(result)
+  try { return stripAnsi(JSON.stringify(result, null, 2)) } catch (_) { return stripAnsi(String(result)) }
+}
+function scalarFields(t) {
+  return extractScalarFields(t && t.args)
+}
+function prettyArgs(t) {
+  try { return JSON.stringify(t && t.args, null, 2) } catch (_) { return String(t && t.args) }
+}
+function toolTitle(t) {
+  return toolInputPreview(t) || ''
+}
+function dotClass(t) {
+  const s = toolState(t)
+  return s === 'running' ? 'run' : s === 'error' ? 'err' : 'ok'
 }
 
 function imageSrc(p) {
@@ -124,20 +167,15 @@ function genImageSrc(img) {
   return img.dataUrl || imageSrc(img.path)
 }
 function isImageBroken(pi) { return !!brokenImageMap.value[pi] }
-function markImageBroken(pi) { brokenImageMap.value[pi] = true }
+function markImageBroken(pi) { brokenImageMap.value = { ...brokenImageMap.value, [pi]: true } }
 function isGenBroken(i) { return !!brokenGenMap.value[i] }
-function markGenBroken(i) { brokenGenMap.value[i] = true }
+function markGenBroken(i) { brokenGenMap.value = { ...brokenGenMap.value, [i]: true } }
 
-function toolPillText(m) {
-  const list = m.tools || []
-  if (!list.length) return ''
-  const uniq = [...new Set(list.map(t => t.name))]
-  if (uniq.length === 1) return `${uniq[0]} ×${list.length}`
-  return `${list.length} 个操作`
-}
-function fmtArgs(v) {
-  try { return JSON.stringify(v, null, 2) } catch (_) { return String(v) }
-}
+const usageText = computed(() => formatUsageLine(props.msg && props.msg.usage, {
+  durationMs: props.msg && props.msg.durationMs,
+  aborted: props.msg && props.msg.aborted,
+}))
+
 function onTextClick(e) {
   const copyBtn = e.target && e.target.closest && e.target.closest('.code-copy-btn')
   if (copyBtn) {
@@ -160,7 +198,7 @@ const typingText = () => props.runPhase === 'spawning' ? '正在启动引擎…'
 </script>
 
 <template>
-  <div class="turn" :class="msg.role">
+  <div class="turn" :id="msg.id ? 'turn-' + msg.id : undefined" :class="msg.role">
     <template v-if="msg.role === 'user'">
       <div class="turn-gutter">›</div>
       <div class="turn-body">
@@ -177,63 +215,68 @@ const typingText = () => props.runPhase === 'spawning' ? '正在启动引擎…'
           <span v-for="(fn, fi) in msg.fileNames" :key="fi" class="file-chip">{{ fn }}</span>
         </div>
         <div class="turn-text" v-html="renderedHtml" @click="onTextClick"></div>
-        <div v-if="canEdit && !running && msg.role === 'user' && msg.text && msg.text !== '(图片)' && msg.text !== '(附件)'" class="turn-actions user-actions">
-          <button class="action-btn" @click="emit('edit', msg)"><Icon name="edit" :size="11" />编辑</button>
+        <div v-if="!running && msg.text && msg.text !== '(图片)' && msg.text !== '(附件)'" class="turn-actions user-actions">
+          <button v-if="canEdit" class="action-btn" @click="emit('edit', msg)"><Icon name="edit" :size="11" />编辑</button>
+          <button class="action-btn" @click="emit('fork', msg)"><Icon name="branch" :size="11" />从此处分叉</button>
         </div>
       </div>
     </template>
     <template v-else>
       <div class="turn-gutter gutter-ai"><Icon name="pi" :size="variant === 'classic' ? 13 : 11" :stroke="variant === 'classic' ? 1.8 : 1.9" /></div>
       <div class="turn-body">
-        <div v-if="msg.thinking || (msg.tools && msg.tools.length)" class="pills">
-          <button v-if="msg.thinking" class="pill" :class="{ open: thinkOpen }" @click="toggleThink">
-            <Icon name="chevronDown" :size="10" class="pill-chev" />
-            <span>思考</span>
-            <span v-if="running && isLast" class="pill-live">进行中</span>
-          </button>
-          <button v-if="msg.tools && msg.tools.length" class="pill" :class="{ open: toolsOpen }" @click="toggleTools">
-            <Icon name="chevronDown" :size="10" class="pill-chev" />
-            <span>{{ toolPillText(msg) }}</span>
-          </button>
-        </div>
+        <button v-if="msg.thinking" class="pill" :class="{ open: thinkOpen }" @click="toggleThink">
+          <Icon name="chevronDown" :size="10" class="pill-chev" />
+          <span>思考</span>
+          <span v-if="running && isLast" class="pill-live">进行中</span>
+        </button>
         <div v-if="msg.thinking && thinkOpen" class="fold-body think-body">{{ msg.thinking }}</div>
-        <div v-if="msg.tools && msg.tools.length && toolsOpen" class="fold-body">
-          <div v-for="(t, k) in msg.tools" :key="t.id || k" class="tool-item">
-            <button class="tool-line" @click="toggleTool(t, k)">
-              <span class="tool-name">{{ t.name }}</span>
-              <Icon name="chevron" :size="11" class="tool-chev" :class="{ open: toolExpanded(t, k) }" />
+
+        <div v-if="msg.tools && msg.tools.length" class="tool-group">
+          <div v-for="(t, k) in msg.tools" :key="t.id || k" class="tool-card" :class="toolState(t)">
+            <button class="tool-head" @click="toggleTool(t, k)">
+              <span class="t-dot" :class="dotClass(t)"></span>
+              <span class="t-name">{{ t.name }}</span>
+              <span class="t-target" :title="toolTitle(t)">{{ toolTitle(t) }}</span>
+              <ToolClock :started-at="t.startedAt || 0" :duration-ms="t.durationMs || 0" :running="t.result === undefined" />
+              <Icon name="chevron" :size="10" class="tool-chev" :class="{ open: toolExpanded(t, k) }" />
             </button>
-            <pre v-if="toolExpanded(t, k)" class="tool-detail">{{ t.result ? fmtArgs(t.args) + '\n→ ' + fmtArgs(t.result) : fmtArgs(t.args) }}</pre>
+            <div v-if="toolExpanded(t, k)" class="tool-detail">
+              <div v-if="scalarFields(t)" class="kv-table">
+                <template v-for="[key, value] in scalarFields(t)" :key="key">
+                  <span class="kv-k">{{ key }}</span><span class="kv-v">{{ value }}</span>
+                </template>
+              </div>
+              <pre v-else class="tool-args">{{ prettyArgs(t) }}</pre>
+              <pre v-if="t.result !== undefined && t.result !== null" class="tool-out">{{ formatResult(t.result) }}</pre>
+              <button v-if="t.name === 'bash' && t.result !== undefined" class="btn-xs analyze-btn" @click="emit('analyze', t)">发给 pi 分析</button>
+            </div>
           </div>
         </div>
+
         <SubagentCard
           v-for="a in subagents" :key="a.id" :agent="a"
           :session-running="running && isLast"
           @cancel="emit('cancelSubagent', $event)"
         />
 
-        <div v-if="msg.gitChanges && msg.gitChanges.files && msg.gitChanges.files.length" class="git-card">
+        <div v-if="showChangeBlock" class="git-card">
           <div class="git-head">
-            <button class="pill" :class="{ open: gitOpen }" @click="gitOpen = !gitOpen">
+            <button class="pill" :class="{ open: changeOpen }" @click="toggleChange">
               <Icon name="chevronDown" :size="10" class="pill-chev" />
               <span>{{ msg.gitChanges.changedCount }} 个文件变更</span>
               <span class="git-stat">+{{ msg.gitChanges.additions }} −{{ msg.gitChanges.deletions }}</span>
             </button>
           </div>
-          <div v-if="gitOpen" class="fold-body">
-            <div v-for="f in msg.gitChanges.files" :key="f.path" class="git-file">
-              <div class="git-file-head">
-                <code class="git-path">{{ f.path }}</code>
-                <span class="git-stat">+{{ f.additions }} −{{ f.deletions }}</span>
-              </div>
-              <pre v-if="f.patch" class="tool-detail git-patch">{{ f.patch }}</pre>
-              <div v-else-if="f.tooLarge" class="git-note">文件过大，未展示 diff</div>
-              <div v-else-if="f.binary" class="git-note">二进制文件，未展示 diff</div>
-            </div>
+          <div v-if="changeOpen" class="diff-stack">
+            <DiffView
+              v-for="f in changeFiles" :key="f.path"
+              :patch="f.patch" :file-path="f.path" :untracked="!!f.untracked"
+              @open-file="emit('openFile', $event)"
+            />
           </div>
         </div>
 
-        <div v-if="msg.text" class="turn-text" v-html="renderedHtml" @click="onTextClick"></div>
+        <div v-if="msg.text" class="turn-text assistant-selectable" v-html="renderedHtml" @click="onTextClick"></div>
         <div v-if="msg.images && msg.images.length" class="gen-grid">
           <div v-for="(img, i) in msg.images" :key="i" class="gen-item">
             <div v-if="isGenBroken(i)" class="img-missing gen-missing" title="原图已清理或仅保存在生成设备">
@@ -252,11 +295,19 @@ const typingText = () => props.runPhase === 'spawning' ? '正在启动引擎…'
           </div>
         </div>
         <div v-if="msg.revisedPrompt" class="revised-prompt">提示词：{{ msg.revisedPrompt }}</div>
+
+        <div v-if="writtenFiles.length" class="written-files">
+          <button v-for="p in writtenFiles" :key="p" class="wf-chip" :title="p" @click="emit('openFile', p)">
+            <Icon name="file" :size="10" />{{ p }}
+          </button>
+        </div>
+
         <div v-if="running && isLast && !msg.text" class="typing"><span class="typing-dot"></span><span>{{ typingText() }}</span></div>
         <div v-if="msg.aborted" class="aborted">已停止</div>
         <div v-if="msg.interrupted" class="aborted">已中断（进程异常退出，可重试）</div>
         <div v-if="msg.error" class="turn-error">{{ msg.error }}</div>
-        <div v-if="!running && (msg.text || msg.error || msg.aborted || (msg.images && msg.images.length))" class="turn-actions">
+        <div v-if="!running && (msg.text || msg.error || msg.aborted || (msg.images && msg.images.length) || usageText)" class="turn-actions">
+          <span v-if="usageText" class="usage-line">{{ usageText }}</span>
           <button v-if="msg.text" class="action-btn" @click="emit('copy', msg.text)"><Icon name="copy" :size="11" />复制</button>
           <button v-if="isLast" class="action-btn" @click="emit('regenerate')"><Icon name="retry" :size="11" />重新生成</button>
         </div>
@@ -274,12 +325,42 @@ const typingText = () => props.runPhase === 'spawning' ? '正在启动引擎…'
 .gen-actions .action-btn { display: inline-flex; align-items: center; gap: 4px; font-size: 10.5px; color: var(--ink-3); padding: 2px 6px; border-radius: 4px; }
 .gen-actions .action-btn:hover { color: var(--accent); background: var(--surface-2); }
 .revised-prompt { margin-top: 6px; font-size: 10.5px; color: var(--ink-3); line-height: 1.5; }
+
+/* 结构化工具卡片 */
+.tool-group { display: flex; flex-direction: column; gap: 4px; margin: 0 0 8px; }
+.tool-card { border: 1px solid var(--line); border-radius: 7px; background: var(--surface); overflow: hidden; }
+.tool-card.ok { border-color: var(--ok-line); }
+.tool-card.running { border-color: var(--line-2); }
+.tool-card.error { border-color: var(--danger); }
+.tool-head { width: 100%; display: flex; align-items: center; gap: 7px; padding: 5px 9px; font-size: 11.5px; text-align: left; }
+.tool-head:hover { background: var(--surface-2); }
+.t-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; }
+.t-dot.ok { background: var(--ok); }
+.t-dot.err { background: var(--danger); }
+.t-dot.run { background: var(--accent); animation: t-pulse 1.2s infinite; }
+@keyframes t-pulse { 0%, 100% { opacity: .35 } 50% { opacity: 1 } }
+.t-name { font-family: var(--mono); font-weight: 600; color: var(--ink); flex: none; }
+.t-target { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); font-size: 11px; color: var(--ink-2); }
+.tool-chev { flex: none; color: var(--ink-3); transition: transform .16s var(--ease); }
+.tool-chev.open { transform: rotate(90deg); }
+.tool-detail { border-top: 1px solid var(--line); background: var(--paper); padding: 7px 9px; display: flex; flex-direction: column; gap: 6px; font-size: 11px; }
+.kv-table { display: grid; grid-template-columns: minmax(60px, 90px) 1fr; gap: 3px 8px; }
+.kv-k { color: var(--ink-3); font-family: var(--mono); }
+.kv-v { color: var(--ink); font-family: var(--mono); word-break: break-all; }
+.tool-args { margin: 0; font-size: 10.5px; line-height: 1.5; color: var(--ink-2); white-space: pre-wrap; word-break: break-word; max-height: 120px; overflow: auto; }
+.tool-out { margin: 0; padding: 6px 8px; border-radius: 5px; background: var(--surface); font-size: 10.5px; line-height: 1.5; color: var(--ink-2); max-height: 160px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
+.tool-card.error .tool-out { color: var(--danger); }
+.analyze-btn { align-self: flex-start; padding: 2px 8px; border-radius: 5px; border: 1px solid var(--line-2); background: var(--paper); color: var(--ink-2); font-size: 10.5px; }
+.analyze-btn:hover { border-color: var(--accent); color: var(--accent); }
+
 .git-card { margin: 6px 0 8px; }
 .git-head { display: flex; align-items: center; gap: 6px; }
 .git-stat { font-size: 10.5px; color: var(--ink-3); font-family: var(--mono); }
-.git-file { border: 1px solid var(--line); border-radius: 6px; margin: 6px 0; overflow: hidden; }
-.git-file-head { display: flex; align-items: center; gap: 8px; padding: 4px 8px; background: var(--surface); }
-.git-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10.5px; color: var(--ink-2); }
-.git-patch { margin: 0; max-height: 240px; }
-.git-note { padding: 6px 8px; font-size: 10.5px; color: var(--ink-3); }
+.diff-stack { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+
+.written-files { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.wf-chip { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 6px; font-family: var(--mono); font-size: 11px; background: var(--surface); border: 1px solid var(--line); color: var(--ink); max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wf-chip:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+
+.usage-line { font-family: var(--mono); font-size: 10.5px; color: var(--ink-3); font-variant-numeric: tabular-nums; margin-right: auto; }
 </style>
