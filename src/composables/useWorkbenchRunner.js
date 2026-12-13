@@ -1,5 +1,5 @@
 // 工作台运行调度、流式输出缓冲、审批门交互、分叉/复制、插话与上下文压缩
-import { ref, computed } from 'vue'
+import { ref, computed, reactive, shallowReactive } from 'vue'
 import { TOOL_PRESETS } from '../workbench-presets.js'
 import { buildWorkbenchTool, saveLastChoice, resolveNewSessionConfig } from '../workbench-config.js'
 import { isRiskyTool, activeRiskSummary, parseApprovalTitle, PI_INSTALL_CMD } from '../constants.js'
@@ -71,7 +71,7 @@ export function useWorkbenchRunner({
   const pendingSessionRestart = new Set()
 
   function newRunState(session, assistant) {
-    return {
+    return shallowReactive({
       sessionId: session.id,
       session,
       assistant,
@@ -86,8 +86,8 @@ export function useWorkbenchRunner({
       finalized: false,
       handle: null,
       gitSnapshot: null,
-      widgets: {},
-    }
+      widgets: reactive({}),
+    })
   }
 
   function flushRunDeltas(state) {
