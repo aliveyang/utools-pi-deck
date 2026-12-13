@@ -168,6 +168,24 @@ describe('workbench-store · UI 状态 / pi 原生互通', () => {
     expect(st.sessions['../bad']).toBeUndefined()
   })
 
+  it('ui-state 超限时裁剪最早的会话标记并继续落盘', () => {
+    for (let round = 0; round < 14; round++) {
+      const sessions = {}
+      for (let i = 0; i < 500; i++) {
+        sessions['s-a' + round + String(i).padStart(4, '0')] = { alias: 'x'.repeat(60), lastReadAt: round * 500 + i }
+      }
+      expect(store.uiUpdate({ sessions })).toBe(true)
+    }
+    const before = store.uiGet()
+    expect(Object.keys(before.sessions).length).toBeGreaterThan(3000)
+    expect(store.uiUpdate({ sessions: { 's-zzzz1': { alias: 'newest', lastReadAt: Date.now() } } })).toBe(true)
+    const after = store.uiGet()
+    expect(after.trimmedAt).toBeGreaterThan(0)
+    expect(after.sessions['s-a00000']).toBeUndefined()
+    expect(after.sessions['s-zzzz1']).toBeTruthy()
+    expect(Buffer.byteLength(JSON.stringify(after), 'utf8')).toBeLessThanOrEqual(512 * 1024)
+  })
+
   it('扫描 pi 原生 .jsonl：按已授权 cwd 过滤、解析工具结果', () => {
     const piRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pideck-pi-'))
     const dir = path.join(piRoot, '--C--proj--')

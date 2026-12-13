@@ -9,7 +9,7 @@ import vm from 'node:vm'
 
 const require = createRequire(import.meta.url)
 
-function loadPreloadWithMocks({ dialogQueue = [], dbItems = {}, localRoot = '', tempRoot = '', enterActions = [], failCore = false, runnerRunSpy = null, execFileSpy = null, resolveExt = false, resolveCorePath = '', rpcEngineStub = null }) {
+function loadPreloadWithMocks({ dialogQueue = [], dbItems = {}, localRoot = '', tempRoot = '', enterActions = [], failCore = false, runnerRunSpy = null, execFileSpy = null, resolveExt = false, resolveCorePath = '', rpcEngineStub = null, userActive = false }) {
   const preloadPath = resolve('public/preload.js')
   const code = readFileSync(preloadPath, 'utf8')
   let enterHandler = null
@@ -28,6 +28,7 @@ function loadPreloadWithMocks({ dialogQueue = [], dbItems = {}, localRoot = '', 
   }
   const sandbox = {
     window: win,
+    navigator: { userActivation: { isActive: !!userActive } },
     CustomEvent: class CustomEvent { constructor(t, o) { this.type = t; this.detail = o && o.detail } },
     performance: { now: () => 0 },
     process,
@@ -447,6 +448,48 @@ describe('preload.js 安全边界契约', () => {
     bridge.run({ cwd: ws, prompt: 'hi', tool: { list: ['read'] } }, {})
     expect(captured.tool.list).toEqual(['read'])
     expect(captured.extensions).toEqual([])
+  })
+
+  it('auto-edit / yolo 需真实用户手势确认后本次进程内才放行', () => {
+    const ws = join(root, 'ws-approval-grant')
+    mkdirSync(ws, { recursive: true })
+    let captured = null
+    const bridge = loadPreloadWithMocks({
+      localRoot, tempRoot, dialogQueue: [[ws]],
+      runnerRunSpy: opts => { captured = opts; return { cancel: () => {}, mode: 'json' } },
+    })
+    bridge.pickFolder()
+    // 无用户手势：不发票据，运行直接拒绝
+    expect(bridge.grantApprovalMode('yolo')).toBe(false)
+    expect(bridge.isApprovalModeGranted('yolo')).toBe(false)
+    expect(() => bridge.run({ cwd: ws, prompt: 'hi', tool: { list: ['read'] }, approvalMode: 'yolo' }, {}))
+      .toThrow('需要在界面中确认')
+    expect(captured).toBeNull()
+
+    // 有真实手势（userActivation.isActive）时确认成功，随后同进程内可用
+    let grantedCaptured = null
+    const active = loadPreloadWithMocks({
+      localRoot, tempRoot, dialogQueue: [[ws]], userActive: true,
+      runnerRunSpy: opts => { grantedCaptured = opts; return { cancel: () => {}, mode: 'json' } },
+    })
+    active.pickFolder()
+    expect(active.grantApprovalMode('auto-edit')).toBe(true)
+    expect(active.isApprovalModeGranted('auto-edit')).toBe(true)
+    expect(active.isApprovalModeGranted('yolo')).toBe(false)
+    active.run({ cwd: ws, prompt: 'hi', tool: { list: ['read'] }, approvalMode: 'auto-edit' }, {})
+    expect(grantedCaptured.approvalMode).toBe('auto-edit')
+    // standard 无需票据
+    active.run({ cwd: ws, prompt: 'hi', tool: { list: ['read'] }, approvalMode: 'standard' }, {})
+    expect(grantedCaptured.approvalMode).toBe('standard')
+  })
+
+  it('workbenchCommand 的 steer / follow_up 与 run 共用审批票据', async () => {
+    const ws = join(root, 'ws-approval-cmd')
+    mkdirSync(ws, { recursive: true })
+    const bridge = loadPreloadWithMocks({ localRoot, tempRoot, dialogQueue: [[ws]], resolveExt: true })
+    bridge.pickFolder()
+    await expect(bridge.workbenchCommand(ws, { sessionId: 'pideck-abcd1234', tool: { list: ['read'] }, approvalMode: 'yolo' }, 'follow_up', { message: 'x' }))
+      .rejects.toThrow('需要在界面中确认')
   })
 
   it('workbenchCommand 不提供 bash 直连通道（上架 2.2 合规）', async () => {

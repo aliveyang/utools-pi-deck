@@ -124,7 +124,7 @@ PiDeck/
    - 默认分组均为「纯文本」或「只读」，`tool.trust` 默认为 `false`（默认传 `--no-approve`，不自动批准项目级 `.pi` 配置）。
    - 分组设置页新增开启 `edit`/`write`/`bash`/`powershell` 或 `trust` 时需两步确认，并在 UI 标红提示；会话首次触发含高风险权限（含 MCP 与「扩展」开关）的发送前，须在输入区上方弹出确认条让用户确认生效权限与工作区目录。
    - 工作台运行时必须通过 `--extension extensions/pideck-approval.js` 加载审批门；每个高风险工具调用提供「允许本次 / 本会话允许同类 / 本会话完全放行 / 拒绝」四档，**不提供跨会话的全局“总是允许”记忆**。审批是 UX 护栏，不是 OS 级沙箱。审批门覆盖 `edit` / `write` / `bash` / `powershell` 与 MCP 工具（`codemode` / `mcp__*`），`edit` / `write` 视为同类；`run()` / `prewarmRpc()` / `workbenchCommand()` 在需要审批的权限已开启而审批门扩展缺失时必须拒绝（fail-closed）。
-   - 审批策略三档：`standard`（逐次审批，默认）、`auto-edit`（自动放行编辑/写入，命令仍需审批）、`yolo`（完全自主免审批）。切换到 `auto-edit` / `yolo` 以及会话级「可编辑 / 完整」权限预设必须经 UI 明确确认并标红；即使完全自主，每次工具调用与文件改动仍由 `runner.cjs` / `workspace-fs.cjs` 写入本机审计。
+   - 审批策略三档：`standard`（逐次审批，默认）、`auto-edit`（自动放行编辑/写入，命令仍需审批）、`yolo`（完全自主免审批）。切换到 `auto-edit` / `yolo` 以及会话级「可编辑 / 完整」权限预设必须经 UI 明确确认并标红；**preload 仅在检测到真实用户手势（`navigator.userActivation.isActive`）后为 `auto-edit` / `yolo` 发放本次插件进程内有效的票据，`run()` 与 `steer` / `follow_up` 无票据一律拒绝**；即使完全自主，每次工具调用与文件改动仍由 `runner.cjs` / `workspace-fs.cjs` 写入本机审计。
    - 自定义技能目录只能通过原生 `pickSkillDir()` 登记并写入本机 `config.json` 的 `approvedSkillDirs`，渲染层不得直接追加路径；移除只删登记项，不删磁盘文件。
 6. **快速模式与工作台新增通道边界**：
    - `quick*` 只接受 `providerId` / 模型 / 消息；API Key 解析与 HTTP 请求全部在 Node 侧完成，消息结构与体积经 `shared/quick-api.cjs` 的 `sanitizeMessages()` 校验，`providerId` 只能命中本机 `quick.json`。快速模式不支持环境变量型（`$VAR`）/ 命令型（`!cmd`）凭证；更换 Base URL 的协议 / 域名 / 端口时必须重新填写 Key；生图结果的远程地址仅允许 https 公网主机或与供应商同源（协议 / 域名 / 端口均相同）。

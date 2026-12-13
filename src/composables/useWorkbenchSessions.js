@@ -23,6 +23,28 @@ function hashId(s) {
 const DEFAULT_PROJECT_KEY = '@default'
 function projectKeyOf(cwd) { return norm(cwd) || DEFAULT_PROJECT_KEY }
 
+// 与 shared/workbench-store.cjs 的上限保持一致：超限时丢弃已归档/最久未读的会话标记
+const UI_STATE_LIMIT = 512 * 1024
+let uiTrimWarnAt = 0
+function uiByteSize(obj) {
+  try { return new TextEncoder().encode(JSON.stringify(obj)).length } catch (_) { return 0 }
+}
+function pruneUiState(state) {
+  let bytes = uiByteSize(state)
+  if (bytes <= UI_STATE_LIMIT) return 0
+  const sessions = state.sessions || {}
+  const score = m => (m && m.archived ? -1e15 : 0) + (Number(m && m.lastReadAt) || 0) + (Number(m && m.archivedAt) || 0) / 1e6
+  const ids = Object.keys(sessions).sort((a, b) => score(sessions[a]) - score(sessions[b]))
+  let removed = 0
+  for (const id of ids) {
+    if (bytes <= UI_STATE_LIMIT) break
+    bytes -= uiByteSize({ [id]: sessions[id] })
+    delete sessions[id]
+    removed++
+  }
+  return removed
+}
+
 export function useWorkbenchSessions({
   groups, defaultCwd, allSessions, currentSession, activeId,
   showToast, refreshSessionsKeep, adoptSession,
@@ -216,7 +238,12 @@ export function useWorkbenchSessions({
     for (const [k, v] of Object.entries((patch && patch.sessions) || {})) {
       next.sessions[k] = { ...(next.sessions[k] || {}), ...v }
     }
+    const trimmed = pruneUiState(next)
     uiState.value = next
+    if (trimmed && Date.now() - uiTrimWarnAt > 60000) {
+      uiTrimWarnAt = Date.now()
+      showToast && showToast('界面状态数据超出上限，已清理最早的会话标记')
+    }
   }
 
   function toggleProjectPin(p) {

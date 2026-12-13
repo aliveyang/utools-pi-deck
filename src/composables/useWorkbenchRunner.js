@@ -590,6 +590,11 @@ export function useWorkbenchRunner({
 
   function dispatchRun(session, g, { prompt, promptPreview, sendFiles, hadHistory }, opts) {
     if (runStates.has(session.id)) return false
+    const dispatchMode = approvalModeForSession(session)
+    if ((dispatchMode === 'auto-edit' || dispatchMode === 'yolo') && !approvalGranted(dispatchMode)) {
+      promptApprovalMode(dispatchMode)
+      return false
+    }
     const assistant = session.messages[session.messages.length - 1]
     const state = newRunState(session, assistant)
     state.cwd = effectiveGroupCwd(g)
@@ -701,6 +706,12 @@ export function useWorkbenchRunner({
   async function sendWorkbench(legacyReadOnly) {
     if (legacyReadOnly.value) {
       showToast('该历史会话仅可查看，请点击「新上下文继续」后再发送')
+      return
+    }
+    // 会话里保存的 auto-edit / yolo 在插件重启后失效，发送前用同一确认弹层重新授权
+    const runMode = approvalModeForSession(currentSession.value)
+    if ((runMode === 'auto-edit' || runMode === 'yolo') && !approvalGranted(runMode)) {
+      promptApprovalMode(runMode)
       return
     }
     if (currentSession.value && runStates.has(currentSession.value.id)) {
@@ -906,9 +917,31 @@ export function useWorkbenchRunner({
     else showToast('会话参数已更新')
   }
 
+  function approvalGranted(mode) {
+    try {
+      return !!(window.piBridge && window.piBridge.isApprovalModeGranted && window.piBridge.isApprovalModeGranted(mode))
+    } catch (_) { return true }
+  }
+  function promptApprovalMode(mode) {
+    sessionConfirm.value = {
+      title: mode === 'yolo' ? '确认开启「完全自主（免审批）」？' : '确认开启「自动放行编辑」？',
+      message: mode === 'yolo'
+        ? '本会话所有工具将直接执行、不再弹出审批；每次工具调用与文件改动仍完整写入本机审计。可随时切回标准审批。'
+        : '本会话 edit / write 将自动放行，Shell、MCP 与其它扩展工具仍需逐次审批；所有执行仍写入本机审计。可随时切回标准审批。',
+      detail: ['范围：当前会话', '插件重启后需重新确认一次'],
+      confirmText: '确认开启',
+      patch: { approvalMode: mode },
+    }
+  }
+
   function onSessionOverride(patch) {
     const s = currentSession.value
     if (!s || s.mode !== 'workbench') return
+    const mode = patch && patch.approvalMode
+    if ((mode === 'auto-edit' || mode === 'yolo') && !approvalGranted(mode)) {
+      promptApprovalMode(mode)
+      return
+    }
     if (patch && patch.mcp === 'all') {
       sessionConfirm.value = {
         title: '确认启用全部 MCP 工具？',
@@ -933,7 +966,16 @@ export function useWorkbenchRunner({
 
   function confirmSessionOverride() {
     const c = sessionConfirm.value
-    sessionConfirm.value = null
+    // 高风险审批策略只能由真实点击确认：Node 侧会校验用户手势后才发放本次进程的放行票据
+    const mode = c && c.patch && c.patch.approvalMode
+    if (mode === 'auto-edit' || mode === 'yolo') {
+      let granted = false
+      try { granted = !!(window.piBridge && window.piBridge.grantApprovalMode && window.piBridge.grantApprovalMode(mode)) } catch (_) {}
+      sessionConfirm.value = null
+      if (!granted) { showToast('未获得系统确认，审批策略保持原状'); return }
+    } else {
+      sessionConfirm.value = null
+    }
     if (c && c.installPi) { installPi(); return }
     if (c && c.patch) applySessionOverride(c.patch)
   }

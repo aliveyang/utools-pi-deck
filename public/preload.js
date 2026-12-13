@@ -93,6 +93,8 @@ if (!core || !localStoreMod) {
     clearExecutable: () => ({ ok: false, error: 'pi-core 加载失败' }),
     isWorkspaceApproved: () => false,
     listApprovedWorkspaces: () => [],
+    grantApprovalMode: () => false,
+    isApprovalModeGranted: () => true,
     auditTailAsync: () => Promise.resolve([]),
     auditExportAsync: () => Promise.resolve(''),
     auditDir: () => '', auditClear: () => ({ removed: 0, failed: 0 }),
@@ -291,6 +293,34 @@ function boot() {
     const s = String(v || '')
     return APPROVAL_MODES.has(s) ? s : 'standard'
   }
+  // 高风险审批策略必须由真实用户手势确认后，在本次插件进程内有效；
+  // 渲染层即便被注入也无法凭空把审批降到 auto-edit / yolo。
+  const approvalGrants = new Set()
+  // userActivation 在个别运行时不可用：退化为「最近 3 秒内出现过真实输入事件」（isTrusted 为真）
+  let lastGestureAt = 0
+  try {
+    const markGesture = ev => { if (ev && ev.isTrusted) lastGestureAt = Date.now() }
+    window.addEventListener('pointerdown', markGesture, true)
+    window.addEventListener('keydown', markGesture, true)
+  } catch (_) {}
+  function hasUserActivation() {
+    try {
+      if (typeof navigator !== 'undefined' && navigator.userActivation && navigator.userActivation.isActive) return true
+    } catch (_) {}
+    return Date.now() - lastGestureAt < 3000
+  }
+  function grantApprovalMode(mode) {
+    const m = String(mode || '')
+    if (m !== 'auto-edit' && m !== 'yolo') return false
+    if (!hasUserActivation()) return false
+    approvalGrants.add(m)
+    return true
+  }
+  function approvalModeGranted(mode) {
+    const m = String(mode || '')
+    return (m !== 'auto-edit' && m !== 'yolo') ? true : approvalGrants.has(m)
+  }
+  const APPROVAL_MODE_UNCONFIRMED = '「自动放行编辑 / 完全自主」需要在界面中确认后才能使用，请重新选择一次审批策略'
   function needsCheckpoint(tool) {
     const t = tool || {}
     if ((t.list || []).some(n => CHECKPOINT_TOOLS.has(n))) return true
@@ -1011,7 +1041,9 @@ function boot() {
       // 审批门扩展缺失时拒绝带写 / 命令 / MCP 权限的运行，避免无门禁执行（先于附件落盘等副作用）
       if (needsApprovalGate(nextTool) && !getApprovalExtensionPath()) throw new Error(APPROVAL_GATE_MISSING)
       const safeFiles = resolveAllowedRunFiles(o.files, safeCwd)
-      return getRunner().run({ ...o, cwd: safeCwd, files: safeFiles, tool: nextTool, extensions, approvalMode: normalizeApprovalMode(o.approvalMode) }, handlers)
+      const approvalMode = normalizeApprovalMode(o.approvalMode)
+      if (!approvalModeGranted(approvalMode)) throw new Error(APPROVAL_MODE_UNCONFIRMED)
+      return getRunner().run({ ...o, cwd: safeCwd, files: safeFiles, tool: nextTool, extensions, approvalMode }, handlers)
     },
     cancel: () => (_runnerInstance ? _runnerInstance.cancel() : false),
     cancelRun: id => (_runnerInstance ? _runnerInstance.cancel(id) : false),
@@ -1125,6 +1157,10 @@ function boot() {
       ])
       const type = String(command || '')
       if (!ALLOWED.has(type)) return Promise.reject(new Error('不支持的 RPC 命令'))
+      // 插话/追加会驱动会话继续执行工具，需与 run() 使用同一份审批确认
+      if ((type === 'steer' || type === 'follow_up') && !approvalModeGranted(normalizeApprovalMode(f.approvalMode))) {
+        return Promise.reject(new Error(APPROVAL_MODE_UNCONFIRMED))
+      }
       const a = (args && typeof args === 'object') ? args : {}
       const cmd = { type }
       if (type === 'fork') {
@@ -1171,6 +1207,8 @@ function boot() {
     clearExecutable,
     isWorkspaceApproved,
     listApprovedWorkspaces: () => getApprovedWorkspaces(),
+    grantApprovalMode,
+    isApprovalModeGranted: approvalModeGranted,
     listSkillsAsync: cwd => {
       const safe = resolveAllowedWorkspaceCwd(cwd, { allowEmpty: true })
       if (safe === null) return Promise.resolve([])
@@ -1644,8 +1682,8 @@ function boot() {
       const eng = getRpcEngine()
       if (!eng) return Promise.resolve(false)
       const safeFlags = (flags && typeof flags === 'object' && flags.tool && typeof flags.tool === 'object')
-        ? { ...flags, approvalMode: normalizeApprovalMode(flags.approvalMode), tool: { ...flags.tool, skillPaths: filterAllowedSkillPaths(flags.tool.skillPaths, safeCwd) } }
-        : { ...(flags || {}), approvalMode: normalizeApprovalMode(flags && flags.approvalMode) }
+        ? { ...flags, approvalMode: approvalModeGranted(normalizeApprovalMode(flags.approvalMode)) ? normalizeApprovalMode(flags.approvalMode) : 'standard', tool: { ...flags.tool, skillPaths: filterAllowedSkillPaths(flags.tool.skillPaths, safeCwd) } }
+        : { ...(flags || {}), approvalMode: approvalModeGranted(normalizeApprovalMode(flags && flags.approvalMode)) ? normalizeApprovalMode(flags && flags.approvalMode) : 'standard' }
       safeFlags.extensions = workbenchExtensions(safeFlags.tool)
       // 审批门扩展缺失时不预热需要审批的权限（随后的 run() 会给出明确错误）
       if (needsApprovalGate(safeFlags.tool) && !getApprovalExtensionPath()) return Promise.resolve(false)

@@ -123,6 +123,8 @@ window.piBridge = {
   takeDroppedFiles: () => [],
   listWorkspaceTree: () => Promise.resolve({ ok: false, error: '浏览器预览不支持目录树', entries: [] }),
   revealWorkspacePath: () => false,
+  grantApprovalMode: () => true,
+  isApprovalModeGranted: () => true,
   detectContextFiles: cwd => syncGet('/context?cwd=' + encodeURIComponent(cwd || '')) || [],
   getDefaults: async cwd => {
     try { return await fetch(BASE + '/defaults?cwd=' + encodeURIComponent(cwd || '')).then(r => r.json()) }

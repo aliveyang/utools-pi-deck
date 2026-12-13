@@ -269,6 +269,7 @@ function createWorkbenchStore(options) {
         projects: (parsed.projects && typeof parsed.projects === 'object') ? parsed.projects : {},
         sessions: (parsed.sessions && typeof parsed.sessions === 'object') ? parsed.sessions : {},
         updatedAt: Number(parsed.updatedAt) || 0,
+        trimmedAt: Number(parsed.trimmedAt) || 0,
       }
     } catch (_) {
       return { version: 1, projects: {}, sessions: {}, updatedAt: 0 }
@@ -326,8 +327,25 @@ function createWorkbenchStore(options) {
     }
     next.updatedAt = Date.now()
     try {
-      const bytes = Buffer.byteLength(JSON.stringify(next), 'utf8')
-      if (bytes > MAX_UI_STATE_BYTES) return false
+      let bytes = Buffer.byteLength(JSON.stringify(next), 'utf8')
+      if (bytes > MAX_UI_STATE_BYTES) {
+        // 超限时优先丢弃已归档、最久未读的会话标记，保证剩余 UI 状态仍能落盘
+        const sessions = next.sessions || {}
+        const score = m => (m && m.archived ? -1e15 : 0) + (Number(m && m.lastReadAt) || 0) + (Number(m && m.archivedAt) || 0) / 1e6
+        const ids = Object.keys(sessions).sort((a, b) => score(sessions[a]) - score(sessions[b]))
+        for (const id of ids) {
+          if (bytes <= MAX_UI_STATE_BYTES) break
+          bytes -= Buffer.byteLength(JSON.stringify(id) + ':' + JSON.stringify(sessions[id]) + ',', 'utf8')
+          delete sessions[id]
+          next.trimmedAt = Date.now()
+        }
+        let finalBytes = Buffer.byteLength(JSON.stringify(next), 'utf8')
+        while (finalBytes > MAX_UI_STATE_BYTES && Object.keys(sessions).length) {
+          delete sessions[Object.keys(sessions).pop()]
+          finalBytes = Buffer.byteLength(JSON.stringify(next), 'utf8')
+        }
+        if (finalBytes > MAX_UI_STATE_BYTES) return false
+      }
     } catch (_) { return false }
     try { fs.mkdirSync(root, { recursive: true }) } catch (_) {}
     return localStore.writeJsonAtomic(uiStateFile, next, { mode: 0o600 })
