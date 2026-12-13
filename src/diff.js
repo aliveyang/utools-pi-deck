@@ -2,7 +2,7 @@
 // 兼容 git-tools.cjs 的 tracked diff（含 diff --git / @@ hunk）与未跟踪文件的纯 '+' 内容
 
 const HUNK_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/
-const TRUNC_MARK_RE = /…（diff 已截断）|\.\.\.\s*\((?:truncated|diff truncated)\)/i
+const TRUNC_MARK_RE = /…（(?:文件较长，)?diff 已截断）|\.\.\.\s*\((?:truncated|diff truncated)\)/i
 const FILE_HEADER_RE = /^(?:diff --git |index |new file mode |deleted file mode |similarity index |rename from |rename to |--- |\+\+\+ )/
 
 function toInt(v, fallback) {
@@ -40,6 +40,7 @@ export function parseUnifiedPatch(patch) {
   let oldNo = 0
   let newNo = 0
   let sawHunk = false
+  let sawFileHeader = false
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]
@@ -48,6 +49,8 @@ export function parseUnifiedPatch(patch) {
       out.note = line.trim()
       continue
     }
+    // 当前 hunk 的旧/新行都已读完时，后续行才可能是下一个文件头
+    if (hunk && hunk.oldSeen >= hunk.oldLines && hunk.newSeen >= hunk.newLines) hunk = null
     const hm = HUNK_RE.exec(line)
     if (hm) {
       sawHunk = true
@@ -62,6 +65,8 @@ export function parseUnifiedPatch(patch) {
         oldLines,
         newStart,
         newLines,
+        oldSeen: 0,
+        newSeen: 0,
         rows: [],
         additions: 0,
         deletions: 0,
@@ -73,9 +78,11 @@ export function parseUnifiedPatch(patch) {
       continue
     }
     // 文件头（diff --git / index / --- a/x / +++ b/x 等）不属于任何 hunk
-    // 注意先于 +/- 判断，避免把 ---/+++ 当成删除/新增行
-    if (FILE_HEADER_RE.test(line)) {
-      hunk = null
+    // '+++ b/x' 只有在前置 '--- ' 文件头之后才按文件头处理，避免吞掉正文
+    const plusHeader = /^\+\+\+ /.test(line)
+    if (!hunk && FILE_HEADER_RE.test(line) &&
+        (!plusHeader || (sawFileHeader && (!untracked || !untracked.rows.length)))) {
+      sawFileHeader = true
       continue
     }
 
@@ -89,6 +96,8 @@ export function parseUnifiedPatch(patch) {
           oldLines: 0,
           newStart: 1,
           newLines: 0,
+          oldSeen: 0,
+          newSeen: 0,
           rows: [],
           additions: 0,
           deletions: 0,
@@ -106,10 +115,14 @@ export function parseUnifiedPatch(patch) {
     const body = line.slice(1)
     if (sig === '+') {
       pushRow(hunk, 'add', body, 0, newNo++)
+      hunk.newSeen++
     } else if (sig === '-') {
       pushRow(hunk, 'del', body, oldNo++, 0)
+      hunk.oldSeen++
     } else if (sig === ' ') {
       pushRow(hunk, 'ctx', body, oldNo++, newNo++)
+      hunk.oldSeen++
+      hunk.newSeen++
     } else if (line === '') {
       // 尾部空行（patch 以换行结束）不是上下文行
       continue

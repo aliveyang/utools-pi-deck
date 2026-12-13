@@ -1,7 +1,7 @@
-// 会话列表、历史抽屉、模式/分组切换、删除/导出与批量清理
+// 会话列表、历史抽屉、模式切换、删除/导出与批量清理
 import { ref, nextTick } from 'vue'
-import { saveActiveId } from '../groups.js'
 import { savePrefsPatch } from '../storage.js'
+import { projectKeyOf } from '../project-key.js'
 import {
   listSessions, getSession, updateSession, deleteSession,
   clearAllSessions, clearSessionsByMode, collectSessionImagePaths, exportMarkdown,
@@ -20,23 +20,23 @@ function removePiSessionFiles(piIds) {
 }
 
 export function useSessionManager({
-  mode, groups, activeId, quickGroups, activeQuickId, activeKey,
+  mode, quickGroups, activeQuickId, activeKey,
   currentSession, sessions, runStates, errorMsg, showHistory,
   legacyReadOnly, contextInfo, inputText, images, attachedFiles,
   composerEl, lastSessionByMode, showToast, resetPaging, scrollChat,
   syncDraftInMemory, flushDraft, saveAttachments, loadAttachmentsFor,
   restoreDraft, restoreAttachments, resetEditing, resetFilePanel,
   resetSessionRisk, loadQuickState, ensureWorkbenchEnv,
-  refreshContextStats, loadTemplates, maybePrewarmRpc,
+  refreshContextStats, loadTemplates, maybePrewarmRpc, setActiveProject,
 }) {
   const historySessions = ref([])
-  // 工作台项目侧边栏需要跨分组的全部会话（不受当前 activeId 过滤）
+  // 工作台项目侧边栏需要全部会话（项目由会话 cwd 聚合，不再按分组过滤）
   const allWorkbenchSessions = ref([])
 
   function refreshSessionsKeep() {
     sessions.value = mode.value === 'quick'
       ? listSessions({ mode: 'quick', groupId: activeQuickId.value })
-      : listSessions({ mode: 'workbench', groupId: activeId.value })
+      : listSessions({ mode: 'workbench' })
     allWorkbenchSessions.value = listSessions({ mode: 'workbench' })
   }
 
@@ -72,8 +72,14 @@ export function useSessionManager({
       loadQuickState()
     } else {
       if (mode.value !== 'workbench') { mode.value = 'workbench'; savePrefsPatch({ mode: 'workbench' }) }
-      if (s.groupId && groups.value.some(g => g.id === s.groupId)) activeId.value = s.groupId
-      sessions.value = listSessions({ mode: 'workbench', groupId: activeId.value })
+      const cwd = s.cwd || (s.config && s.config.cwd) || ''
+      if (cwd) {
+        // 旧会话/原生会话补齐项目归属所需的 cwd 与 projectKey
+        s.config = { ...(s.config || {}), cwd }
+        if (!s.projectKey) s.projectKey = projectKeyOf(cwd)
+      }
+      if (setActiveProject && cwd) setActiveProject(cwd)
+      sessions.value = listSessions({ mode: 'workbench' })
     }
     const live = runStates.get(s.id)
     currentSession.value = (live && live.session) ? live.session : s
@@ -142,8 +148,8 @@ export function useSessionManager({
 
   function selectGroup(id, opts) {
     const fromEnter = !!(opts && opts.fromEnter)
-    const current = mode.value === 'quick' ? activeQuickId.value : activeId.value
-    if (id === current) return
+    if (mode.value !== 'quick') return
+    if (id === activeQuickId.value) return
     if (!fromEnter) {
       syncDraftInMemory()
       flushDraft()
@@ -151,12 +157,8 @@ export function useSessionManager({
     }
     resetEditing()
     legacyReadOnly.value = false
-    if (mode.value === 'quick') {
-      activeQuickId.value = id
-      savePrefsPatch({ activeQuickId: id })
-    } else {
-      activeId.value = id
-    }
+    activeQuickId.value = id
+    savePrefsPatch({ activeQuickId: id })
     lastSessionByMode[mode.value] = ''
     if (fromEnter) return
     resetSessionRisk()
@@ -166,7 +168,6 @@ export function useSessionManager({
     refreshSessions()
     restoreDraft()
     restoreAttachments()
-    if (mode.value === 'workbench') maybePrewarmRpc()
   }
 
   function newChat() {
@@ -225,6 +226,12 @@ export function useSessionManager({
       currentSession.value = nextSession
       contextInfo.value = null
       legacyReadOnly.value = false
+      // 会话已跨项目聚合：回退到其他项目的会话时同步切换项目，避免发送落到旧目录
+      if (nextSession && nextSession.mode !== 'quick') {
+        const nextCwd = nextSession.cwd || (nextSession.config && nextSession.config.cwd) || ''
+        if (nextCwd && setActiveProject) setActiveProject(nextCwd)
+        if (mode.value === 'workbench' && maybePrewarmRpc) maybePrewarmRpc()
+      }
       if (!nextLive && nextSession && nextSession.mode === 'workbench' && nextSession.piSessionId &&
           Array.isArray(nextSession.messages) && nextSession.messages.length &&
           window.piBridge && window.piBridge.hasPiSessionFile) {

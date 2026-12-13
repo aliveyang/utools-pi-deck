@@ -29,6 +29,8 @@ const getWbStoreMod = lazyShared('workbench-store.cjs')
 const getMcpStoreMod = lazyShared('mcp-store.cjs')
 const getGitToolsMod = lazyShared('git-tools.cjs')
 const getWorkspaceFsMod = lazyShared('workspace-fs.cjs')
+const getWorkbenchApiMod = lazyShared('workbench-api.cjs')
+const getWorkspaceApiMod = lazyShared('workspace-api.cjs')
 
 const fs = require('node:fs')
 const path = require('node:path')
@@ -1027,7 +1029,43 @@ function boot() {
     return false
   }
 
+  // 工作台会话与工作区文件封装下沉到 shared；此处只注入白名单校验、审计与 uTools 能力
+  const wbApiMod = getWorkbenchApiMod()
+  const wbApi = wbApiMod
+    ? wbApiMod.createWorkbenchApi({ getWbStore, resolveAllowedWorkspaceCwd, auditRecord })
+    : {
+        wbList: () => [], wbGet: () => null, wbSave: () => false, wbRemove: () => null, wbClear: () => [],
+        wbUiStateGet: () => ({ version: 1, projects: {}, sessions: {}, updatedAt: 0 }),
+        wbUiStateUpdate: () => false, wbListNativeSessions: () => [],
+        wbNativeGet: () => ({ ok: false, error: '工作台存储模块加载失败' }),
+        wbBuildExcerpt: () => ({ ok: false, error: '工作台存储模块加载失败' }),
+      }
+  const wsApiMod = getWorkspaceApiMod()
+  const wsApi = wsApiMod
+    ? wsApiMod.createWorkspaceApi({
+        getWorkspaceFs,
+        resolveAllowedWorkspaceCwd,
+        resolveWorkspaceImportSources,
+        resolveWithinRoot: localStoreMod.resolveWithinRoot,
+        getUtools: () => window.utools,
+        takeDropped: () => { const out = droppedFiles.slice(); droppedFiles.length = 0; return out },
+        fs,
+      })
+    : {
+        readWorkspaceFile: () => Promise.resolve({ ok: false, error: '工作区模块加载失败' }),
+        readWorkspaceImage: () => Promise.resolve({ ok: false, error: '工作区模块加载失败' }),
+        writeWorkspaceFile: () => Promise.resolve({ ok: false, error: '工作区模块加载失败' }),
+        createWorkspaceEntry: () => Promise.resolve({ ok: false, error: '工作区模块加载失败' }),
+        moveWorkspaceEntry: () => Promise.resolve({ ok: false, error: '工作区模块加载失败' }),
+        deleteWorkspaceEntry: () => Promise.resolve({ ok: false, error: '工作区模块加载失败' }),
+        importWorkspaceFiles: () => Promise.resolve({ ok: false, error: '工作区模块加载失败' }),
+        listWorkspaceTree: () => Promise.resolve({ ok: false, error: '工作区模块加载失败', entries: [] }),
+        takeDroppedFiles: () => [], revealWorkspacePath: () => false,
+      }
+
   window.piBridge = {
+    ...wbApi,
+    ...wsApi,
     run: (opts, handlers) => {
       const o = (opts && typeof opts === 'object') ? opts : {}
       const safeCwd = resolveAllowedWorkspaceCwd(o.cwd)
@@ -1235,99 +1273,6 @@ function boot() {
       if (!safe) return Promise.resolve([])
       return core.listFilesAsync(safe, query)
     },
-    // 工作区文件：只读预览 + 受控编辑/增删移/导入（所有写操作审计，路径限制在已授权工作区）
-    readWorkspaceFile: (cwd, rel) => {
-      const safeCwd = resolveAllowedWorkspaceCwd(cwd)
-      if (!safeCwd) return Promise.resolve({ ok: false, error: '工作目录尚未授权' })
-      const wfs = getWorkspaceFs()
-      if (!wfs) return Promise.resolve({ ok: false, error: '工作区模块加载失败' })
-      try { return Promise.resolve(wfs.readWorkspaceFile(safeCwd, rel)) }
-      catch (e) { return Promise.resolve({ ok: false, error: String((e && e.message) || e) }) }
-    },
-    readWorkspaceImage: (cwd, rel) => {
-      const safeCwd = resolveAllowedWorkspaceCwd(cwd)
-      if (!safeCwd) return Promise.resolve({ ok: false, error: '工作目录尚未授权' })
-      const wfs = getWorkspaceFs()
-      if (!wfs) return Promise.resolve({ ok: false, error: '工作区模块加载失败' })
-      try { return Promise.resolve(wfs.readWorkspaceImage(safeCwd, rel)) }
-      catch (e) { return Promise.resolve({ ok: false, error: String((e && e.message) || e) }) }
-    },
-    writeWorkspaceFile: (cwd, rel, input) => {
-      const safeCwd = resolveAllowedWorkspaceCwd(cwd)
-      if (!safeCwd) return Promise.resolve({ ok: false, error: '工作目录尚未授权' })
-      const wfs = getWorkspaceFs()
-      if (!wfs) return Promise.resolve({ ok: false, error: '工作区模块加载失败' })
-      try { return Promise.resolve(wfs.writeWorkspaceFile(safeCwd, rel, input || {})) }
-      catch (e) { return Promise.resolve({ ok: false, error: String((e && e.message) || e) }) }
-    },
-    createWorkspaceEntry: (cwd, rel, input) => {
-      const safeCwd = resolveAllowedWorkspaceCwd(cwd)
-      if (!safeCwd) return Promise.resolve({ ok: false, error: '工作目录尚未授权' })
-      const wfs = getWorkspaceFs()
-      if (!wfs) return Promise.resolve({ ok: false, error: '工作区模块加载失败' })
-      try { return Promise.resolve(wfs.createWorkspaceEntry(safeCwd, rel, input || {})) }
-      catch (e) { return Promise.resolve({ ok: false, error: String((e && e.message) || e) }) }
-    },
-    moveWorkspaceEntry: (cwd, fromRel, toRel) => {
-      const safeCwd = resolveAllowedWorkspaceCwd(cwd)
-      if (!safeCwd) return Promise.resolve({ ok: false, error: '工作目录尚未授权' })
-      const wfs = getWorkspaceFs()
-      if (!wfs) return Promise.resolve({ ok: false, error: '工作区模块加载失败' })
-      try { return Promise.resolve(wfs.moveWorkspaceEntry(safeCwd, fromRel, toRel)) }
-      catch (e) { return Promise.resolve({ ok: false, error: String((e && e.message) || e) }) }
-    },
-    deleteWorkspaceEntry: (cwd, rel, input) => {
-      const safeCwd = resolveAllowedWorkspaceCwd(cwd)
-      if (!safeCwd) return Promise.resolve({ ok: false, error: '工作目录尚未授权' })
-      const wfs = getWorkspaceFs()
-      if (!wfs) return Promise.resolve({ ok: false, error: '工作区模块加载失败' })
-      try { return Promise.resolve(wfs.deleteWorkspaceEntry(safeCwd, rel, input || {})) }
-      catch (e) { return Promise.resolve({ ok: false, error: String((e && e.message) || e) }) }
-    },
-    importWorkspaceFiles: (cwd, dirRel, srcPaths, opts) => {
-      const safeCwd = resolveAllowedWorkspaceCwd(cwd)
-      if (!safeCwd) return Promise.resolve({ ok: false, error: '工作目录尚未授权' })
-      const wfs = getWorkspaceFs()
-      if (!wfs) return Promise.resolve({ ok: false, error: '工作区模块加载失败' })
-      try {
-        const safeSources = resolveWorkspaceImportSources(srcPaths, safeCwd)
-        if (!safeSources.length) return Promise.resolve({ ok: false, error: '没有已授权的导入源文件' })
-        return Promise.resolve(wfs.importWorkspaceFiles(safeCwd, dirRel, safeSources, opts || {}))
-          .catch(e => ({ ok: false, error: String((e && e.message) || e) }))
-      } catch (e) { return Promise.resolve({ ok: false, error: String((e && e.message) || e) }) }
-    },
-    listWorkspaceTree: (cwd, opts) => {
-      const safeCwd = resolveAllowedWorkspaceCwd(cwd)
-      if (!safeCwd) return Promise.resolve({ ok: false, error: '工作目录尚未授权', entries: [] })
-      const wfs = getWorkspaceFs()
-      if (!wfs) return Promise.resolve({ ok: false, error: '工作区模块加载失败', entries: [] })
-      try { return Promise.resolve(wfs.listWorkspaceTree(safeCwd, opts || {})) }
-      catch (e) { return Promise.resolve({ ok: false, error: String((e && e.message) || e), entries: [] }) }
-    },
-    takeDroppedFiles: () => {
-      const out = droppedFiles.slice()
-      droppedFiles.length = 0
-      return out
-    },
-    // 在工作区根目录或文件所在文件夹中定位：目录打开，文件只做文件夹定位
-    revealWorkspacePath: (cwd, rel) => {
-      const safeCwd = resolveAllowedWorkspaceCwd(cwd)
-      if (!safeCwd) return false
-      const target = localStoreMod.resolveWithinRoot(safeCwd, rel)
-      if (!target) return false
-      try {
-        const st = fs.statSync(target)
-        if (st.isDirectory() && window.utools && window.utools.shellOpenPath) {
-          Promise.resolve(window.utools.shellOpenPath(target)).catch(() => {})
-          return true
-        }
-        if (st.isFile() && window.utools && window.utools.shellShowItemInFolder) {
-          window.utools.shellShowItemInFolder(target)
-          return true
-        }
-      } catch (_) {}
-      return false
-    },
     detectContextFiles: cwd => {
       const safe = resolveAllowedWorkspaceCwd(cwd, { allowEmpty: true })
       if (safe === null) return []
@@ -1370,7 +1315,7 @@ function boot() {
       return auditRecord({
         type: 'extension',
         action: e.action === 'enable' ? 'enable' : 'disable',
-        groupName: String(e.groupName || '').slice(0, 60),
+        groupName: String(e.projectName || e.groupName || '').slice(0, 60),
         cwd: String(e.cwd || '').slice(0, 300),
       })
     },
@@ -1565,66 +1510,6 @@ function boot() {
         }
       }
       return getStore().writeLocal(key, value)
-    },
-    // 工作台本地会话（同步文件读写，不经 dbStorage/云同步）；删除类操作在 Node 侧记审计
-    wbList: () => { const s = getWbStore(); return s ? s.list() : [] },
-    wbGet: id => { const s = getWbStore(); return s ? s.get(id) : null },
-    wbSave: session => { const s = getWbStore(); return s ? s.save(session) : false },
-    wbRemove: id => {
-      const s = getWbStore()
-      const r = s ? s.remove(id) : null
-      // 审计按会话记录（count=1），同时保留实际删除的文件数，便于定位被删的是哪个会话
-      if (r && r.removed) {
-        auditRecord({ type: 'data', action: 'delete-session', count: 1, sessionId: String(id || '').slice(0, 80), files: Number(r.removed) || 0 })
-      }
-      return r ? r.session : null
-    },
-    wbClear: () => {
-      const s = getWbStore()
-      const r = s ? s.clear() : null
-      if (r && r.removed) {
-        const count = Array.isArray(r.sessions) ? r.sessions.length : 1
-        auditRecord({ type: 'data', action: 'clear-sessions', count, files: Number(r.removed) || 0 })
-      }
-      return r ? r.sessions : []
-    },
-    // 工作台 UI 状态 / pi 原生 .jsonl 互通（全部限已授权工作区，不写同步库）
-    wbUiStateGet: () => { const s = getWbStore(); return s && s.uiGet ? s.uiGet() : { version: 1, projects: {}, sessions: {}, updatedAt: 0 } },
-    wbUiStateUpdate: patch => { const s = getWbStore(); return s && s.uiUpdate ? s.uiUpdate(patch) : false },
-    wbListNativeSessions: cwds => {
-      const s = getWbStore()
-      if (!s || !s.nativeList) return []
-      const safe = []
-      for (const cwd of (Array.isArray(cwds) ? cwds : [])) {
-        const ok = resolveAllowedWorkspaceCwd(cwd)
-        if (ok) safe.push(ok)
-      }
-      if (!safe.length) return []
-      try { return s.nativeList(safe) } catch (_) { return [] }
-    },
-    wbNativeGet: (piSessionId, cwds) => {
-      const s = getWbStore()
-      if (!s || !s.nativeRead) return { ok: false, error: '工作台存储模块加载失败' }
-      const safe = []
-      for (const cwd of (Array.isArray(cwds) ? cwds : [])) {
-        const ok = resolveAllowedWorkspaceCwd(cwd)
-        if (ok) safe.push(ok)
-      }
-      if (!safe.length) return { ok: false, error: '工作目录尚未授权' }
-      try { return s.nativeRead(piSessionId, safe) } catch (e) { return { ok: false, error: String((e && e.message) || e) } }
-    },
-    wbBuildExcerpt: (id, opts) => {
-      const s = getWbStore()
-      if (!s || !s.excerptFor) return { ok: false, error: '工作台存储模块加载失败' }
-      const o = (opts && typeof opts === 'object') ? { ...opts } : {}
-      const safe = []
-      for (const cwd of (Array.isArray(o.cwds) ? o.cwds : [])) {
-        const ok = resolveAllowedWorkspaceCwd(cwd)
-        if (ok) safe.push(ok)
-      }
-      o.cwds = safe
-      if (typeof o.maxChars === 'number') o.maxChars = Math.max(1000, Math.min(16000, o.maxChars))
-      try { return s.excerptFor(id, o) } catch (e) { return { ok: false, error: String((e && e.message) || e) } }
     },
     // Git 快照 / 本轮 diff（只读，不提供回滚；仅 Git 仓库）
     gitSummary: (cwd, snap) => {

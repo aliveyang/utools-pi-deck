@@ -2,7 +2,6 @@
 // 输入区：高风险确认条、图片/文件附件（粘贴/拖拽/按钮选择）、/ 技能、@ 文件、快捷状态栏
 import { ref, computed, nextTick } from 'vue'
 import Icon from './Icon.vue'
-import StatusReadout from './StatusReadout.vue'
 import QuickStatus from './QuickStatus.vue'
 import { sendKeyLabel, TARGET_LANGS } from '../constants.js'
 
@@ -17,11 +16,7 @@ const props = defineProps({
   templates: { type: Array, default: () => [] },
   files: { type: Array, default: () => [] },
   filesLoading: { type: Boolean, default: false },
-  activeGroup: { type: Object, required: true },
-  models: { type: Array, default: () => [] },
-  defaults: { type: Object, default: () => ({}) },
   cwdLabel: { type: String, default: '~' },
-  rpcStatus: { type: String, default: '' },
   running: { type: Boolean, default: false },
   sendKeyMode: { type: String, default: 'ctrl' },
   isMac: { type: Boolean, default: false },
@@ -43,7 +38,7 @@ const emit = defineEmits([
   'update:modelValue', 'send', 'cancel', 'confirmRisk', 'cancelRisk',
   'readImageFile', 'removeImage', 'addFile', 'removeFile',
   'requestFiles', 'preview', 'toggleSendKey',
-  'updateGroup', 'pickCwd', 'openGroupSettings', 'notify', 'setTargetLang', 'resolveApproval', 'cancelEdit',
+  'notify', 'setTargetLang', 'resolveApproval', 'cancelEdit',
   'openQuickSettings',
 ])
 
@@ -286,7 +281,7 @@ const canSend = computed(() => !!(props.modelValue.trim() || props.images.length
 
     <div v-if="pendingRiskConfirm" class="risk-confirm-bar">
       <div class="risk-confirm-text">
-        <strong>当前分组启用了高风险权限</strong>：{{ activeRiskSummary }}；工作区：<code>{{ cwdLabel }}</code>
+        <strong>当前会话启用了高风险权限</strong>：{{ activeRiskSummary }}；工作区：<code>{{ cwdLabel }}</code>
       </div>
       <div class="risk-confirm-actions">
         <button class="mini-btn" @click="emit('cancelRisk')">取消</button>
@@ -357,19 +352,6 @@ const canSend = computed(() => !!(props.modelValue.trim() || props.images.length
           :invalid="quickInvalid"
           :configured="quickConfigured"
           @open="emit('openQuickSettings')"
-        />
-        <StatusReadout
-          v-if="variant === 'console' && !quickMode"
-          variant="composer"
-          :group="activeGroup"
-          :models="models"
-          :defaults="defaults"
-          :cwd-label="cwdLabel"
-          :rpc-status="rpcStatus"
-          :disabled="running"
-          @update-group="emit('updateGroup', $event)"
-          @pick-cwd="emit('pickCwd')"
-          @open-group-settings="emit('openGroupSettings')"
         />
         <span class="spacer"></span>
         <button class="sendkey" @click="emit('toggleSendKey')" title="点击切换发送键">

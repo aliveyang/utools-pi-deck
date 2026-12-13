@@ -24,7 +24,7 @@ const emit = defineEmits(['jump', 'earlier'])
 </template>
 
 <style scoped>
-.minimap { width: 14px; flex: none; display: flex; flex-direction: column; align-items: center; padding: 16px 2px; gap: 8px; user-select: none; overflow: hidden; }
+.minimap { width: 10px; flex: none; display: flex; flex-direction: column; align-items: center; padding: 16px 2px; gap: 8px; user-select: none; overflow: hidden; }
 .mm-node {
   width: 6px; height: 14px; border-radius: 3px; background: var(--line-2);
   cursor: pointer; position: relative; transition: background .15s, transform .15s, height .15s;

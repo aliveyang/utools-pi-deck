@@ -106,7 +106,7 @@ onMounted(load)
       </div>
       <div v-if="!skills.length && !loading" class="sk-empty">未发现技能（目录需包含 SKILL.md）</div>
     </div>
-    <div class="sk-hint">启用方式：在工作台分组里勾选技能，或在会话工具条按会话开关。</div>
+    <div class="sk-hint">启用方式：在工作台「默认配置」中开启技能，或在会话工具条按会话开关。</div>
   </div>
 </template>
 

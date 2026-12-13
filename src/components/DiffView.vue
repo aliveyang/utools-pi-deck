@@ -30,12 +30,12 @@ function applyWidth(w) {
 
 onMounted(() => {
   if (!rootEl.value) return
-  applyWidth(rootEl.value.parentElement ? rootEl.value.parentElement.getBoundingClientRect().width : 0)
-  if (typeof ResizeObserver === 'function' && rootEl.value.parentElement) {
+  applyWidth(rootEl.value.getBoundingClientRect().width)
+  if (typeof ResizeObserver === 'function') {
     ro = new ResizeObserver(entries => {
       for (const e of entries) applyWidth(e.contentRect.width)
     })
-    ro.observe(rootEl.value.parentElement)
+    ro.observe(rootEl.value)
   }
 })
 onBeforeUnmount(() => {
@@ -91,7 +91,7 @@ function expand() { expanded.value = true }
         </template>
       </template>
 
-      <button v-if="remaining" class="d-more" @click="expand">展开剩余 {{ remaining }} 行</button>
+      <button v-if="remaining && !expanded" class="d-more" @click="expand">展开剩余 {{ remaining }} 行</button>
       <div v-if="parsed.truncated" class="d-note">{{ parsed.note || 'diff 已截断' }}</div>
     </div>
   </div>

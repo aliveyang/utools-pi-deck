@@ -16,8 +16,8 @@
   - 更严重的是 `cwd`（工作目录）绑死在 Group 上，用户多项目并行开发时，要么反复改同一个分组的 `cwd`，要么手动建一堆“项目分组”。
 - **重构方案**：
   - **工作台侧边栏改为「按项目工作区聚合」**：每个已授权的 `cwd`（同 Git 仓库的多 Worktree 自动合并归属主仓 `projectRoot`）就是一个可折叠的项目组，支持置顶项目、自定义别名、直接点 `+` 在该项目下新建会话；
-  - 原 `groups.js` 中的 `PRESET_DEFS`（纯文本 / 只读 / 可编辑 / 完整）降维为**工具权限预设（Tool Preset）**，不再与 `cwd` 绑定；
-  - **多设备云同步平滑迁移（防破坏旧端）**：对云同步键 `pideck.groups.v1` **只做只读兼容迁移、绝不破坏性覆写**；新版工作台权限/提示词预设写入独立新键 `pideck.wb.presets.v1`；所有本机绝对路径 `cwd` 与项目置顶/别名全部下沉到本机 `<localRoot>/workbench/ui-state.json`（修正原设计将本机绝对路径写入云同步库的跨设备脏数据缺陷）。
+  - 原 `groups.js` 中的 `PRESET_DEFS`（纯文本 / 只读 / 可编辑 / 完整）降维为**工具权限预设（Tool Preset）**，不再与 `cwd` 绑定；工作台分组实体、设置页「分组」页签与旧同步键 `pideck.groups.v1` 的读写已彻底移除（不做旧数据兼容迁移）；
+  - **全局默认配置**：工作台权限预设、审批策略、扩展、AGENTS.md 规范、提示词模板与附加提示词收进 `设置 → 工作台 → 默认配置`，写入独立新键 `pideck.wb.presets.v1`；新会话继承本机 `localStorage` 最近一次显式选择（`pideck.wb.lastChoice.v1`，审批策略除外，始终取全局默认），未选择时使用全局默认；所有本机绝对路径 `cwd` 与项目置顶/别名全部下沉到本机 `<localRoot>/workbench/ui-state.json`。
 
 ### 重构 2：消除配置入口 3 处重复与三层覆盖打架，建立单一事实来源
 - **原设计痛点**：
@@ -220,7 +220,7 @@ flowchart TB
 
 | 阶段 | 新增文件 | 重构 / 修改文件 |
 | --- | --- | --- |
-| **Phase 0（架构重构）** | `src/views/QuickWorkspace.vue`、`src/views/WorkbenchView.vue`、`src/composables/useWorkbenchSessions.js`、`src/composables/useWorkbenchRun.js`、`src/composables/useWorkspaceFiles.js` | `src/App.vue`（瘦身为薄壳）、`src/groups.js`（旧分组迁移逻辑）、`src/components/WorkbenchBar.vue`、`src/components/WorkbenchDrawer.vue`、`src/composables/usePrefs.js`（移除工作台独立 `SessionControls` 行与 `console` 双布局分支） |
+| **Phase 0（架构重构）** | `src/views/QuickWorkspace.vue`、`src/views/WorkbenchView.vue`、`src/composables/useWorkbenchSessions.js`、`src/composables/useWorkbenchRunner.js`、`src/composables/useWorkspaceFiles.js` | `src/App.vue`（瘦身为薄壳）、`src/groups.js`（旧分组迁移逻辑）、`src/components/WorkbenchBar.vue`、`src/components/WorkbenchDrawer.vue`、`src/composables/usePrefs.js`（移除工作台独立 `SessionControls` 行与 `console` 双布局分支） |
 | **Phase 1（读码升级）** | `src/diff.js`、`src/components/DiffView.vue`、`src/tool-format.js`、`src/components/ToolClock.vue` | `src/components/TurnItem.vue`、`src/components/WorkbenchDrawer.vue` |
 | **Phase 2（完整权限）** | `shared/workspace-fs.cjs`、`src/file-tree.js`、`src/components/QuotePopover.vue`、`src/components/BranchNavigator.vue` | `shared/runner.cjs`、`public/preload.js`、`src/dev-bridge.js`、`src/components/Composer.vue`、`src/components/TurnList.vue`、`src/components/TurnItem.vue`、`src/components/WorkbenchDrawer.vue`、`src/components/Sidebar.vue` |
 | **Phase 3（互通治理）** | `src/composer-keys.js`、`src/session-ref-parser.js`、`src/components/ChatMinimap.vue` | `shared/workbench-store.cjs`、`shared/git-tools.cjs`、`public/preload.js`、`src/dev-bridge.js`、`src/components/Sidebar.vue`、`src/components/Composer.vue`、`src/components/TurnItem.vue`、`src/components/WorkbenchDrawer.vue` |
@@ -239,8 +239,8 @@ flowchart TB
 7. `tests/git-worktree.test.js` + `tests/preload-security.test.js`：Worktree 分支占用/脏删确认、未授权 `cwd` 全面拦截。
 
 ### 5.2 构建与 uTools 提审自检（`dist/`）
-- [ ] `npm test` 100% 通过，`npm run build` 无报错。
-- [ ] `dist/preload.js` 与 `dist/shared/*.cjs` 保持明文可读，无原生二进制（无 `.node`/`.exe`）、无外部 npm 依赖、无向渲染层暴露的裸 `spawn` 通道。
-- [ ] 同步更新 `AGENTS.md` 第 3.3 节安全边界说明（登记 `workspace-fs.cjs`、Worktree 授权、审计规则及用户显式开启的「完全自主免审批」策略边界）。
-- [ ] `utools.dbStorage` 零污染（`pideck.groups.v1` 只读迁移不动旧结构；本机 `cwd`/UI 状态均存于 `<localRoot>/workbench/ui-state.json` 与 `localStorage`）。
+- [x] `npm test` 100% 通过，`npm run build` 无报错。
+- [x] `dist/preload.js` 与 `dist/shared/*.cjs` 保持明文可读，无原生二进制（无 `.node`/`.exe`）、无外部 npm 依赖、无向渲染层暴露的裸 `spawn` 通道。
+- [x] 同步更新 `AGENTS.md` 第 3.3 节安全边界说明（登记 `workspace-fs.cjs`、Worktree 授权、审计规则及用户显式开启的「完全自主免审批」策略边界）。
+- [x] `utools.dbStorage` 零污染（旧分组键不再读写；工作台默认配置在 `pideck.wb.presets.v1`，本机 `cwd`/UI 状态均存于 `<localRoot>/workbench/ui-state.json` 与 `localStorage`）。
 - [ ] 在 uTools 主窗（`544px` 高）与独立宽窗（`1200×800`）验证全链路：项目切分 → 完整权限读写/编辑文件 → `!` 快捷 Shell → Diff 双列/单列 → 双分支与划词引用 → `#` 会话引用 → 审批提醒。

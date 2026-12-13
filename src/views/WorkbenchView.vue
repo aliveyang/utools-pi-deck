@@ -12,9 +12,11 @@ import ChatMinimap from '../components/ChatMinimap.vue'
 import QuotePopover from '../components/QuotePopover.vue'
 import { useWorkbenchSessions } from '../composables/useWorkbenchSessions.js'
 import { useWorkspaceFiles } from '../composables/useWorkspaceFiles.js'
-import { createSession, listSessions, splitTitleSuffix } from '../sessions.js'
+import { createSession, splitTitleSuffix } from '../sessions.js'
 import { buildSessionReference, appendSessionReference, splitSessionReferences } from '../session-ref-parser.js'
 import { stripAnsi } from '../tool-format.js'
+import { resolveNewSessionConfig } from '../workbench-config.js'
+import { projectKeyOf, projectNameOf } from '../project-key.js'
 
 const ctx = inject('pideck')
 const state = ctx.state
@@ -54,25 +56,27 @@ function clampDrawer(n) {
   return Math.max(300, Math.min(560, v))
 }
 
-const groupsRef = computed({ get: () => state.groups, set: v => { state.groups = v } })
 const defaultCwdRef = computed({ get: () => state.defaultCwd, set: v => { state.defaultCwd = v } })
 const allSessionsRef = computed({ get: () => state.allWorkbenchSessions || [], set: v => { state.allWorkbenchSessions = v } })
 const currentSessionRef = computed({ get: () => state.currentSession, set: v => { state.currentSession = v } })
-const activeIdRef = computed({ get: () => state.activeId, set: v => { state.activeId = v } })
+
+function setActiveProject(p) {
+  const cwd = (p && p.cwd) || ''
+  state.activeProject = { key: (p && p.key) || projectKeyOf(cwd), cwd, name: (p && p.name) || projectNameOf(cwd) }
+}
 
 const sessionsModel = useWorkbenchSessions({
-  groups: groupsRef,
   defaultCwd: defaultCwdRef,
   allSessions: allSessionsRef,
   currentSession: currentSessionRef,
-  activeId: activeIdRef,
   showToast: actions.showToast,
   refreshSessionsKeep: actions.refreshSessionsKeep,
   adoptSession: actions.adoptSession,
+  setActiveProject,
 })
 
 const filesModel = useWorkspaceFiles({
-  getCwd: () => (state.activeGroup && state.activeGroup.cwd) || state.defaultCwd || '',
+  getCwd: () => (state.activeProject && state.activeProject.cwd) || state.defaultCwd || '',
   isRunning: () => state.running,
   showToast: actions.showToast,
 })
@@ -88,8 +92,8 @@ const currentProject = computed(() => {
     const hit = list.find(p => (p.sessions || []).some(s => s.id === cur.id))
     if (hit) return hit
   }
-  const byGroup = list.find(p => p.groupId === state.activeId)
-  return byGroup || list[0] || null
+  const key = state.activeProject && state.activeProject.key
+  return list.find(p => p.key === key) || list[0] || null
 })
 const cwdLabel = computed(() => (currentProject.value && (currentProject.value.name || currentProject.value.cwd)) || state.activeCwdLabel)
 const currentBranch = computed(() => {
@@ -154,9 +158,19 @@ watch(() => state.currentChangeMsg, () => {
 })
 
 watch(() => currentProject.value && currentProject.value.key, () => {
+  const cp = currentProject.value
+  if (!cp) return
+  // 项目按主仓库归并，但会话自身可能位于 Worktree：以会话 cwd 为准，避免把运行目录改回主仓库
+  const cur = state.currentSession
+  const curCwd = cur ? sessionsModel.sessionCwd(cur) : ''
+  const useSessionCwd = !!curCwd && projectKeyOf(curCwd) !== cp.key
+  setActiveProject(useSessionCwd
+    ? { key: projectKeyOf(curCwd), cwd: curCwd, name: projectNameOf(curCwd) }
+    : cp)
   filesModel.resetForCwd()
   loadWorktrees()
-})
+  actions.refreshProjectResources && actions.refreshProjectResources()
+}, { immediate: true })
 
 watch(() => state.currentSession && state.currentSession.id, () => {
   activeTurnIndex.value = -1
@@ -219,12 +233,8 @@ onMounted(async () => {
     ro.observe(rootEl.value)
   }
   await sessionsModel.init()
-  // 进入工作台时把 activeId 对齐到当前项目的优先分组（旧版 agent=只读）
   const cp = currentProject.value
-  if (!state.currentSession && cp && cp.groupId && state.activeId !== cp.groupId) {
-    activeIdRef.value = cp.groupId
-    actions.refreshSessionsKeep()
-  }
+  if (cp) setActiveProject(cp)
   loadWorktrees()
   filesModel.restoreExpanded()
   filesModel.refreshTree()
@@ -245,32 +255,29 @@ onUnmounted(() => {
 
 function startSession(project) {
   if (!project) return
-  const g = sessionsModel.ensureProjectGroup(project.cwd)
-  activeIdRef.value = g.id
+  actions.syncActiveDrafts && actions.syncActiveDrafts()
+  setActiveProject(project)
   actions.refreshSessionsKeep()
   const cur = state.currentSession
-  if (cur && cur.groupId === g.id && (!cur.messages || !cur.messages.length)) {
+  if (cur && cur.projectKey === project.key && (!cur.messages || !cur.messages.length)) {
+    actions.restoreActiveDrafts && actions.restoreActiveDrafts()
     nextTick(() => composerRef.value && composerRef.value.focusInput())
     return
   }
-  const s = createSession(g.id, {
-    cwd: g.cwd,
-    tool: g.tool,
-    model: g.model,
-    thinking: g.thinking,
-    prompt: g.prompt,
-  }, { mode: 'workbench' })
+  const { config, overrides } = resolveNewSessionConfig(project.cwd)
+  const s = createSession(project.key, config, { mode: 'workbench', overrides })
   actions.adoptSession(s)
+  actions.restoreActiveDrafts && actions.restoreActiveDrafts()
   nextTick(() => composerRef.value && composerRef.value.focusInput())
 }
 
 async function selectSession(s) {
   if (s.native) {
+    actions.syncActiveDrafts && actions.syncActiveDrafts()
     const session = await sessionsModel.openNativeSession(s)
     if (session) {
-      const g = sessionsModel.ensureProjectGroup(session.cwd)
-      activeIdRef.value = g.id
       actions.refreshSessionsKeep()
+      actions.restoreActiveDrafts && actions.restoreActiveDrafts()
       sessionsModel.markSessionRead(s.id)
     }
   } else {
@@ -302,8 +309,7 @@ function addProject() {
   if (!window.piBridge || !window.piBridge.pickFolder) return actions.showToast('当前环境不支持选择文件夹')
   const dir = window.piBridge.pickFolder()
   if (!dir) return
-  sessionsModel.ensureProjectGroup(dir)
-  sessionsModel.updateUi({ projects: { [dir]: {} } })
+  sessionsModel.updateUi({ projects: { [projectKeyOf(dir)]: {} } })
   actions.bumpWorkspaceAuth && actions.bumpWorkspaceAuth()
   sessionsModel.refreshNative()
   actions.showToast('已添加项目：' + dir)
@@ -351,8 +357,14 @@ function insertAt(path) {
   nextTick(() => composerRef.value && composerRef.value.focusInput())
 }
 function insertQuote(text) {
-  const quoted = String(text || '').split('\n').map(l => '> ' + l).join('\n')
-  state.inputText = quoted + '\n\n' + (state.inputText || '')
+  const raw = String(text || '').trim()
+  if (!raw) return
+  const quoted = raw.split('\n').map(l => '> ' + l).join('\n') + '\n\n'
+  if (composerRef.value && composerRef.value.insertTextAtCaret) {
+    composerRef.value.insertTextAtCaret(quoted)
+    return
+  }
+  state.inputText = quoted + (state.inputText || '')
   nextTick(() => composerRef.value && composerRef.value.focusInput())
 }
 function analyzeTool(t) {
@@ -515,21 +527,20 @@ function recallHistory(index) {
   if (v != null) state.inputText = v
 }
 
-// 工作台里的项目分组是内存派生分组：改目录等于切换到目标目录对应的项目组，
-// 直接改写 cwd 会产生重复分组 id 且无法持久化。
+// 工作台项目由 cwd 派生：改目录等于切换到目标目录对应的项目，不写回同步库。
 function pickCwd() {
-  const p = currentProject.value
-  const g = p && p.groupId ? (state.groups || []).find(x => x.id === p.groupId) : null
-  if (!g || g.kind !== 'project') return actions.pickGroupCwd()
   const b = window.piBridge
   if (!b || !b.pickFolder) return actions.showToast('当前环境不支持选择文件夹')
   const dir = b.pickFolder()
   if (!dir) return
-  const ng = sessionsModel.ensureProjectGroup(dir)
-  sessionsModel.updateUi({ projects: { [dir]: {} } })
+  const cp = currentProject.value
+  if (cp && (cp.cwd || '').replace(/\\/g, '/').toLowerCase() === dir.replace(/\\/g, '/').toLowerCase()) {
+    return actions.showToast('已在当前项目：' + dir)
+  }
+  sessionsModel.updateUi({ projects: { [projectKeyOf(dir)]: {} } })
   actions.bumpWorkspaceAuth && actions.bumpWorkspaceAuth()
-  actions.refreshSessionsKeep && actions.refreshSessionsKeep()
-  activeIdRef.value = ng.id
+  // 项目即会话归属：切换目录后为新项目建会话，避免界面仍显示旧项目的转录
+  startSession({ key: projectKeyOf(dir), cwd: dir, name: projectNameOf(dir) })
   actions.showToast('已切换项目：' + dir)
 }
 </script>
@@ -691,7 +702,7 @@ function pickCwd() {
           :files="state.files"
           :files-loading="state.filesLoading"
           :session="state.currentSession"
-          :group="state.activeGroup"
+          :wb-defaults="state.workbenchDefaults"
           :models="state.models"
           :defaults="state.defaults"
           :running="state.running"

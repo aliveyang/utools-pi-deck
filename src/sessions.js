@@ -312,13 +312,12 @@ export function getSession(id) {
   return (s && s.id) ? s : null
 }
 
-export function createSession(groupId, config, opts) {
+export function createSession(scopeId, config, opts) {
   const options = opts || {}
   const mode = options.mode === 'quick' ? 'quick' : 'workbench'
   const id = 's-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6)
   const session = {
     id,
-    groupId,
     mode,
     kind: options.kind || '',
     config: config ? { ...config } : {},
@@ -329,6 +328,12 @@ export function createSession(groupId, config, opts) {
     usage: null,
     createdAt: Date.now(),
     updatedAt: Date.now(),
+  }
+  // groupId 仅作为兼容字段/快速分组作用域保留；工作台以 projectKey 标识项目
+  session.groupId = scopeId
+  if (mode === 'workbench') session.projectKey = scopeId || ''
+  if (mode === 'workbench' && options.overrides && typeof options.overrides === 'object') {
+    session.overrides = { ...options.overrides }
   }
   const bridge = wbBridge()
   if (mode === 'workbench' && bridge) {

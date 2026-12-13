@@ -1,6 +1,6 @@
 // 草稿防抖持久化、按分组附件缓存与快速模式历史消息编辑状态
 import { ref, watch, nextTick } from 'vue'
-import { loadDrafts, saveDrafts } from '../groups.js'
+import { loadDrafts, saveDrafts } from '../drafts.js'
 
 const DRAFT_DEBOUNCE_MS = 5000
 

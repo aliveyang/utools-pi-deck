@@ -1,27 +1,14 @@
 // 工作台项目/会话聚合：按已授权 cwd 聚合项目，合并本地会话与 pi 原生 .jsonl 会话
 import { ref, computed } from 'vue'
-import { makeTool } from '../groups.js'
+import { makeTool } from '../workbench-presets.js'
+import { DEFAULT_PROJECT_KEY, normCwd, projectKeyOf, projectNameOf } from '../project-key.js'
 
 function bridge() {
   return (typeof window !== 'undefined' && window.piBridge) ? window.piBridge : null
 }
 function norm(p) {
-  return String(p || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+  return normCwd(p)
 }
-function baseName(p) {
-  const s = String(p || '').replace(/\\/g, '/').replace(/\/+$/, '')
-  const parts = s.split('/')
-  return parts[parts.length - 1] || ''
-}
-function hashId(s) {
-  let h = 5381
-  const v = String(s || '')
-  for (let i = 0; i < v.length; i++) h = ((h << 5) + h + v.charCodeAt(i)) >>> 0
-  return h.toString(36)
-}
-// 默认工作区（cwd 为空）在 ui-state 里用哨兵键持久化，避免空键被存储层拒绝
-const DEFAULT_PROJECT_KEY = '@default'
-function projectKeyOf(cwd) { return norm(cwd) || DEFAULT_PROJECT_KEY }
 
 // 与 shared/workbench-store.cjs 的上限保持一致：超限时丢弃已归档/最久未读的会话标记
 const UI_STATE_LIMIT = 512 * 1024
@@ -46,8 +33,8 @@ function pruneUiState(state) {
 }
 
 export function useWorkbenchSessions({
-  groups, defaultCwd, allSessions, currentSession, activeId,
-  showToast, refreshSessionsKeep, adoptSession,
+  defaultCwd, allSessions, currentSession,
+  showToast, refreshSessionsKeep, adoptSession, setActiveProject,
 }) {
   const uiState = ref({ version: 1, projects: {}, sessions: {}, updatedAt: 0 })
   const approved = ref([])
@@ -60,11 +47,14 @@ export function useWorkbenchSessions({
     return repoRoots.value[norm(cwd)] || cwd
   }
 
+  function sessionCwd(session) {
+    if (!session) return ''
+    return session.cwd || (session.config && session.config.cwd) || ''
+  }
+
   function projectCwdOf(session) {
     if (!session) return defaultCwd.value || ''
-    if (session.cwd) return session.cwd
-    const g = groups.value.find(x => x.id === session.groupId)
-    return (g && g.cwd) || defaultCwd.value || ''
+    return sessionCwd(session) || defaultCwd.value || ''
   }
 
   async function loadUiState() {
@@ -93,34 +83,9 @@ export function useWorkbenchSessions({
     }
     add(defaultCwd.value || '')
     for (const a of approved.value) add(a)
-    for (const g of groups.value) if (g.cwd) add(g.cwd)
     for (const s of allSessions.value) add(projectCwdOf(s))
     for (const k of Object.keys(uiState.value.projects || {})) add(k)
     return [...out.values()]
-  }
-
-  // 确保 cwd 有对应的内存分组（不写入云同步库）；旧分组直接复用
-  function ensureProjectGroup(cwd) {
-    const raw = String(cwd || '').trim()
-    const key = norm(raw)
-    const matches = groups.value.filter(x => norm(x.cwd) === key)
-    let g = matches.find(x => x.kind === 'agent') || matches.find(x => (x.tool && (x.tool.list || []).length) > 0) || matches[0]
-    if (g) return g
-    const id = 'proj-' + hashId(key || 'default')
-    g = {
-      id,
-      kind: 'project',
-      name: baseName(raw) || '默认工作区',
-      prompt: '',
-      model: '',
-      thinking: '',
-      cwd: raw,
-      targetLang: '',
-      tool: makeTool('read'),
-      localOnly: true,
-    }
-    groups.value = [...groups.value, g]
-    return g
   }
 
   function projectMeta(cwd) {
@@ -131,45 +96,39 @@ export function useWorkbenchSessions({
 
   const projects = computed(() => {
     const byKey = new Map()
-    const put = (cwd, g) => {
+    const put = cwd => {
       const key = norm(cwd)
       const raw = String(cwd || '')
       const meta = projectMeta(raw)
       if (!byKey.has(key)) {
         byKey.set(key, {
-          key: key || 'default',
+          key: key || DEFAULT_PROJECT_KEY,
           cwd: raw,
-          name: meta.alias || baseName(raw) || '默认工作区',
+          name: meta.alias || projectNameOf(raw),
           pinned: !!meta.pinned,
           collapsed: !!meta.collapsed,
           showArchived: !!meta.showArchived,
           order: Number(meta.order) || 0,
-          groupId: g ? g.id : '',
           sessions: [],
         })
-      } else if (g && (!byKey.get(key).groupId || (g.kind === 'agent' && byKey.get(key).groupId !== g.id))) {
-        byKey.get(key).groupId = g.id
       }
       return byKey.get(key)
     }
-    for (const g of groups.value) {
-      if (g.kind === 'translate') continue
-      const cc = canonicalCwd(g.cwd || '')
-      put(cc, norm(cc) === norm(g.cwd) ? g : null)
-    }
-    put(canonicalCwd(defaultCwd.value || ''), null)
-    for (const a of approved.value) put(canonicalCwd(a), null)
-    for (const key of Object.keys(uiState.value.projects || {})) put(canonicalCwd(key === DEFAULT_PROJECT_KEY ? '' : key), null)
+    put(canonicalCwd(defaultCwd.value || ''))
+    for (const a of approved.value) put(canonicalCwd(a))
+    for (const key of Object.keys(uiState.value.projects || {})) put(canonicalCwd(key === DEFAULT_PROJECT_KEY ? '' : key))
     for (const s of allSessions.value) {
       const cwd = projectCwdOf(s)
       const cc = canonicalCwd(cwd)
-      const g = groups.value.find(x => x.id === s.groupId) || null
-      const p = put(cc, norm(cc) === norm(cwd) ? g : null)
+      const p = put(cc)
       p.sessions.push({ ...s, projectKey: p.key, projectCwd: cwd })
     }
+    // 已落到本地会话文件的 pi 会话不得再以原生 .jsonl 形态重复出现；
+    // allSessions 会随时刷新，这里实时比对，避免 init 时快照过期导致双份展示。
+    const localPi = new Set(allSessions.value.map(s => s.piSessionId).filter(Boolean))
     for (const s of nativeSessions.value) {
-      if (s.duplicateOf) continue
-      const p = put(canonicalCwd(s.cwd), null)
+      if (s.duplicateOf || (s.piSessionId && localPi.has(s.piSessionId))) continue
+      const p = put(canonicalCwd(s.cwd))
       p.sessions.push({ ...s, projectKey: p.key, projectCwd: s.cwd })
     }
     for (const p of byKey.values()) {
@@ -212,21 +171,36 @@ export function useWorkbenchSessions({
     if (loaded.value) return
     loaded.value = true
     await Promise.all([loadUiState(), loadApproved()])
-    for (const cwd of knownCwds()) ensureProjectGroup(cwd)
     await loadNative()
   }
 
   async function refreshNative() {
     await loadApproved()
-    for (const cwd of knownCwds()) ensureProjectGroup(cwd)
     await loadNative()
   }
 
   function updateUi(patch) {
     const b = bridge()
+    const prevCount = Object.keys((uiState.value && uiState.value.sessions) || {}).length
     if (b && b.wbUiStateUpdate) {
-      try { b.wbUiStateUpdate(patch) } catch (_) {}
+      try {
+        const ok = b.wbUiStateUpdate(patch)
+        // 以落盘结果为准回读，避免前端裁剪算法与 Node 侧不一致导致标记“跳变”
+        if (ok !== false && b.wbUiStateGet) {
+          const cur = b.wbUiStateGet()
+          if (cur && typeof cur === 'object') {
+            uiState.value = { version: 1, projects: {}, sessions: {}, ...cur }
+            const nextCount = Object.keys(cur.sessions || {}).length
+            if (nextCount < prevCount && Date.now() - uiTrimWarnAt > 60000) {
+              uiTrimWarnAt = Date.now()
+              showToast && showToast('界面状态数据超出上限，已清理最早的会话标记')
+            }
+            return
+          }
+        }
+      } catch (_) {}
     }
+    // 桥不可用（浏览器预览）或写盘失败：仅维护内存副本
     const next = {
       ...uiState.value,
       projects: { ...(uiState.value.projects || {}) },
@@ -296,11 +270,12 @@ export function useWorkbenchSessions({
       const r = b.wbNativeGet(s.id, knownCwds())
       if (!r || !r.ok) { showToast && showToast((r && r.error) || '无法读取该会话'); return null }
       const session = r.session
-      // 原生会话归属其 cwd 对应的项目组：发送时才会续接同一 pi 会话而不是静默新建
-      const g = ensureProjectGroup(session.cwd)
-      session.groupId = g.id
-      // 先切主动分组再 adopt，避免 refreshContextStats / prewarm 读到旧工作区
-      activeId.value = g.id
+      const cwd = sessionCwd(session)
+      // 原生 .jsonl 的 config 只含 model/thinking，补上 cwd 与 projectKey 供项目归属和分叉使用
+      session.config = { ...(session.config || {}), cwd }
+      session.projectKey = projectKeyOf(cwd)
+      // 先切当前项目再 adopt，避免 refreshContextStats / prewarm 读到旧工作区
+      setActiveProject && setActiveProject({ key: session.projectKey, cwd, name: projectNameOf(cwd) })
       adoptSession && adoptSession(session)
       return session
     } catch (e) {
@@ -319,10 +294,14 @@ export function useWorkbenchSessions({
     if (remote && b && piId && b.workbenchCommand) {
       const cwd = projectCwdOf(session)
       try {
+        // 改名只需临时 read 权限进程；命令结束后立即回收，避免与真实预设进程并存同一 session-id
         const flags = { tool: makeTool('read'), sessionId: piId }
         await b.prewarmRpc(cwd, flags)
         await b.workbenchCommand(cwd, flags, 'set_session_name', { name: title })
       } catch (_) { /* 外部 CLI 会话可能无 RPC，仍更新本地展示 */ }
+      finally {
+        if (b.stopSessionRpc) { try { b.stopSessionRpc(piId) } catch (_) {} }
+      }
     }
     if (session) {
       session.title = title
@@ -355,7 +334,7 @@ export function useWorkbenchSessions({
   return {
     uiState, approved, nativeSessions, loaded, projects, repoRoots,
     init, refreshNative, loadNative, loadUiState,
-    ensureProjectGroup, projectCwdOf, projectMeta, canonicalCwd,
+    projectCwdOf, sessionCwd, projectMeta, canonicalCwd,
     updateUi, toggleProjectPin, toggleProjectCollapsed, setProjectAlias,
     markSessionRead, sessionUnread,
     sessionArchived, toggleSessionArchived, toggleProjectShowArchived, moveProject,

@@ -67,7 +67,7 @@ const usageRoot = computed(() => (usage.value && usage.value.root) || '')
       <button v-if="defaultCwd" class="mini-btn" @click="emit('setDefaultCwd', '')">清除</button>
     </div>
     <span v-if="!defaultCwdApproved" class="hint warn">该目录尚未在本机授权（可能来自云同步或旧配置），请点击「选择」重新授权后再发送。</span>
-    <span v-else class="hint accent">分组未单独设置时使用：{{ displayCwd('') }}</span>
+    <span v-else class="hint accent">项目未单独指定时使用：{{ displayCwd('') }}</span>
 
     <div class="field-label">发送快捷键</div>
     <div class="engine-row">

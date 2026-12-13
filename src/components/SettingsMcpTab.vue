@@ -205,7 +205,7 @@ defineExpose({ isDirty })
   <div class="mcp-pane">
     <div class="mcp-head">
       <span class="mcp-title">MCP 服务器</span>
-      <span class="mcp-sub">新增后按分组启用才会进入模型上下文；「测试」会实际启动所有已启用服务器的进程</span>
+      <span class="mcp-sub">新增后需在工作台「默认配置」或会话工具条中开启才会进入模型上下文；「测试」会实际启动所有已启用服务器的进程</span>
       <span class="spacer"></span>
       <button class="mini-btn" :disabled="loading" @click="load">{{ loading ? '读取中…' : '刷新' }}</button>
       <button class="mini-btn accent-btn" @click="showForm ? (showForm = false) : addNew()">{{ showForm ? '收起' : '+ 新增服务器' }}</button>

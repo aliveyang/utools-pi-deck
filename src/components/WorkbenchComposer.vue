@@ -3,7 +3,7 @@
 import { ref, computed, watch, onBeforeUnmount, nextTick } from 'vue'
 import Icon from './Icon.vue'
 import { THINKING_LEVELS, THINKING_LABELS, sendKeyLabel } from '../constants.js'
-import { PRESET_LABEL, presetOf } from '../groups.js'
+import { PRESET_LABEL } from '../workbench-presets.js'
 import { detectTokenTrigger, resolveComposerKey, isShellMode, shellCommandOf } from '../composer-keys.js'
 import { splitSessionReferences } from '../session-ref-parser.js'
 import { stripAnsi } from '../tool-format.js'
@@ -25,7 +25,7 @@ const props = defineProps({
   files: { type: Array, default: () => [] },
   filesLoading: { type: Boolean, default: false },
   session: { type: Object, default: null },
-  group: { type: Object, default: null },
+  wbDefaults: { type: Object, default: () => ({}) },
   models: { type: Array, default: () => [] },
   defaults: { type: Object, default: () => ({}) },
   running: { type: Boolean, default: false },
@@ -109,13 +109,13 @@ const menuItems = computed(() => {
 })
 
 const ov = computed(() => (props.session && props.session.overrides) || {})
-const group = computed(() => props.group || {})
-const currentModel = computed(() => ov.value.model || (props.session && props.session.config && props.session.config.model) || group.value.model || '')
-const currentThinking = computed(() => ov.value.thinking || (props.session && props.session.config && props.session.config.thinking) || group.value.thinking || '')
-const currentPreset = computed(() => ov.value.toolPreset || presetOf(group.value.tool))
-const currentApproval = computed(() => ov.value.approvalMode || 'standard')
-const currentSkills = computed(() => ov.value.skills || '')
-const currentMcp = computed(() => ov.value.mcp || '')
+const wb = computed(() => props.wbDefaults || {})
+const currentModel = computed(() => ov.value.model || (props.session && props.session.config && props.session.config.model) || wb.value.model || '')
+const currentThinking = computed(() => ov.value.thinking || (props.session && props.session.config && props.session.config.thinking) || wb.value.thinking || '')
+const currentPreset = computed(() => ov.value.toolPreset || wb.value.toolPreset || 'read')
+const currentApproval = computed(() => ov.value.approvalMode || wb.value.approvalMode || 'standard')
+const currentSkills = computed(() => (ov.value.skills !== undefined && ov.value.skills !== '') ? ov.value.skills : (wb.value.skills || 'off'))
+const currentMcp = computed(() => (ov.value.mcp !== undefined && ov.value.mcp !== '') ? ov.value.mcp : (wb.value.mcp || 'off'))
 const defaultModelText = computed(() => {
   const raw = (props.defaults && (props.defaults.modelName || props.defaults.modelId)) || ''
   return raw ? `默认 (${String(raw).split('·')[0].trim()})` : '默认模型'
@@ -141,7 +141,7 @@ function focusInput(pos) {
 }
 function closeMenus() { trigger.value = null }
 function hasOpenMenu() { return !!trigger.value }
-defineExpose({ focusInput, closeMenus, hasOpenMenu })
+defineExpose({ focusInput, closeMenus, hasOpenMenu, insertTextAtCaret })
 
 function onInput(e) {
   const val = e.target.value
@@ -252,8 +252,17 @@ function setOption(key, value) {
 }
 function setSkillsMcp(v) {
   if (v === 'off') emit('set-session-option', { skills: 'off', mcp: 'off' })
-  else if (v === 'skills-only') emit('set-session-option', { skills: '', mcp: 'off' })
-  else emit('set-session-option', { skills: '', mcp: '' })
+  else if (v === 'skills-only') emit('set-session-option', { skills: 'all', mcp: 'off' })
+  else emit('set-session-option', { skills: 'all', mcp: 'all' })
+}
+function insertTextAtCaret(text) {
+  const t = String(text || '')
+  if (!t) return
+  const el = inputEl.value
+  const v = props.modelValue || ''
+  const pos = (el && typeof el.selectionStart === 'number') ? Math.min(el.selectionStart, v.length) : v.length
+  emit('update:modelValue', v.slice(0, pos) + t + v.slice(pos))
+  nextTick(() => focusInput(pos + t.length))
 }
 function removeRefChip(ref) {
   const v = props.modelValue || ''

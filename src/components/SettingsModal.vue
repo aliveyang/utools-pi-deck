@@ -1,10 +1,10 @@
 <script setup>
-// 设置模态框：三类（通用 / 快速 / 工作台），工作台下设环境与模型、分组
+// 设置模态框：三类（通用 / 快速 / 工作台），工作台下设环境与模型、默认配置、技能、MCP
 import { ref, computed, nextTick } from 'vue'
 import Icon from './Icon.vue'
 import SettingsGeneralTab from './SettingsGeneralTab.vue'
 import SettingsQuickTab from './SettingsQuickTab.vue'
-import SettingsGroupsTab from './SettingsGroupsTab.vue'
+import SettingsWorkbenchDefaults from './SettingsWorkbenchDefaults.vue'
 import SettingsModelTab from './SettingsModelTab.vue'
 import SettingsMcpTab from './SettingsMcpTab.vue'
 import SettingsSkillsTab from './SettingsSkillsTab.vue'
@@ -12,7 +12,7 @@ import SettingsAuditTab from './SettingsAuditTab.vue'
 import { useConfirm } from '../composables/useConfirm.js'
 
 defineProps({
-  groups: { type: Array, default: () => [] },
+  workbenchDefaults: { type: Object, default: () => ({}) },
   models: { type: Array, default: () => [] },
   skills: { type: Array, default: () => [] },
   defaults: { type: Object, default: () => ({}) },
@@ -30,7 +30,7 @@ defineProps({
 
 const emit = defineEmits([
   'close', 'setLayout', 'setDefaultCwd', 'pickDefaultCwd', 'setSendKeyMode',
-  'saveGroup', 'deleteGroup', 'refreshModels', 'openPath', 'recheckEnv', 'installPi',
+  'workbenchDefaultsSaved', 'refreshModels', 'openPath', 'recheckEnv', 'installPi',
   'clearAllSessions', 'configSaved', 'notify', 'copyCmd', 'openLink', 'workspaceAuthorized',
   'quickUpdated', 'quickGroups', 'deleteQuickGroup', 'clearQuickSessions', 'clearWorkbenchSessions', 'clearImages', 'setNotify',
 ])
@@ -42,24 +42,23 @@ const SETTINGS_TABS = [
 ]
 const WORKBENCH_TABS = [
   { id: 'diag', label: '环境与模型' },
-  { id: 'groups', label: '分组' },
+  { id: 'defaults', label: '默认配置' },
   { id: 'skills', label: '技能' },
   { id: 'mcp', label: 'MCP' },
 ]
 
 const settingsTab = ref('general')
 const workbenchTab = ref('diag')
-const editingGroup = ref(null)
 const quickEditing = ref(null)
-const groupsTabEl = ref(null)
 const quickTabEl = ref(null)
 const modelTabEl = ref(null)
 const mcpTabEl = ref(null)
+const defaultsTabEl = ref(null)
 const { confirm: confirmDiscard, reset: resetDiscard } = useConfirm(4000)
 
 function isAnyDirty() {
-  if (editingWorkbench.value || editingQuick.value) return true
-  const checks = [quickTabEl, groupsTabEl, modelTabEl, mcpTabEl]
+  if (editingQuick.value) return true
+  const checks = [quickTabEl, modelTabEl, mcpTabEl, defaultsTabEl]
   return checks.some(r => r.value && typeof r.value.isDirty === 'function' && r.value.isDirty())
 }
 function requestClose() {
@@ -78,12 +77,9 @@ function requestBack() {
   backFromEditing()
 }
 
-const editingWorkbench = computed(() =>
-  settingsTab.value === 'workbench' && workbenchTab.value === 'groups' && !!editingGroup.value)
 const editingQuick = computed(() => settingsTab.value === 'quick' && !!quickEditing.value)
-const editingAny = computed(() => editingWorkbench.value || editingQuick.value)
+const editingAny = computed(() => editingQuick.value)
 const headerTitle = computed(() => {
-  if (editingWorkbench.value) return '编辑分组 · ' + ((editingGroup.value && editingGroup.value.name) || '未命名')
   if (editingQuick.value) return '编辑快速分组 · ' + ((quickEditing.value && quickEditing.value.name) || '未命名')
   return '设置'
 })
@@ -94,7 +90,6 @@ function switchTab(id) {
     resetDiscard()
   }
   settingsTab.value = id
-  editingGroup.value = null
   quickEditing.value = null
 }
 
@@ -107,28 +102,22 @@ function switchWorkbenchTab(id) {
 }
 
 function backFromEditing() {
-  if (editingWorkbench.value && groupsTabEl.value) groupsTabEl.value.clearEditing()
-  else if (editingQuick.value && quickTabEl.value) quickTabEl.value.clearEditing()
+  if (editingQuick.value && quickTabEl.value) quickTabEl.value.clearEditing()
 }
 
 function openTab(id, opts) {
   resetDiscard()
-  // 若当前正好停在某个编辑页，先让子组件退回列表，避免标题/标签页与主体不一致
-  if (groupsTabEl.value) groupsTabEl.value.clearEditing()
+  // 若当前正好停在快速分组编辑页，先让子组件退回列表，避免标题/标签页与主体不一致
   if (quickTabEl.value) quickTabEl.value.clearEditing()
-  editingGroup.value = null
   quickEditing.value = null
   if (id === 'diag') {
     settingsTab.value = 'workbench'
     workbenchTab.value = 'diag'
     return
   }
-  if (id === 'groups') {
+  if (id === 'defaults') {
     settingsTab.value = 'workbench'
-    workbenchTab.value = 'groups'
-    if (opts && opts.editGroupId) {
-      nextTick(() => { groupsTabEl.value && groupsTabEl.value.openGroupById(opts.editGroupId) })
-    }
+    workbenchTab.value = 'defaults'
     return
   }
   if (id === 'quick') {
@@ -146,11 +135,11 @@ function handleEsc() {
   if (isAnyDirty()) {
     if (!confirmDiscard('discard')) { emit('notify', '有未保存修改，再按一次 Esc'); return true }
     resetDiscard()
-    if (editingWorkbench.value || editingQuick.value) { backFromEditing(); return true }
+    if (editingQuick.value) { backFromEditing(); return true }
     emit('close')
     return true
   }
-  if (editingWorkbench.value || editingQuick.value) {
+  if (editingQuick.value) {
     backFromEditing()
     return true
   }
@@ -162,7 +151,7 @@ defineExpose({ handleEsc, openTab })
 
 <template>
   <div class="modal-mask" @click.self="requestClose">
-    <div class="modal" :class="{ wide: settingsTab === 'workbench' && workbenchTab === 'groups' && !editingGroup }">
+    <div class="modal">
       <div class="modal-head">
         <button
           v-if="editingAny"
@@ -181,7 +170,7 @@ defineExpose({ handleEsc, openTab })
         >{{ t.label }}</button>
       </div>
 
-      <div v-if="settingsTab === 'workbench' && !editingWorkbench" class="subtabs">
+      <div v-if="settingsTab === 'workbench' && !editingAny" class="subtabs">
         <button
           v-for="t in WORKBENCH_TABS" :key="t.id" class="subtab"
           :class="{ active: workbenchTab === t.id }" @click="switchWorkbenchTab(t.id)"
@@ -226,21 +215,13 @@ defineExpose({ handleEsc, openTab })
         @notify="emit('notify', $event)"
       />
 
-      <SettingsGroupsTab
-        v-else-if="settingsTab === 'workbench' && workbenchTab === 'groups'"
-        ref="groupsTabEl"
-        :groups="groups"
+      <SettingsWorkbenchDefaults
+        v-else-if="settingsTab === 'workbench' && workbenchTab === 'defaults'"
+        ref="defaultsTabEl"
+        :defaults="workbenchDefaults"
         :models="models"
-        :skills="skills"
-        :defaults="defaults"
-        :default-cwd="defaultCwd"
-        :display-cwd="displayCwd"
-        :workspace-auth-rev="workspaceAuthRev"
-        @editing-change="editingGroup = $event"
-        @save-group="emit('saveGroup', $event)"
-        @delete-group="emit('deleteGroup', $event)"
-        @refresh-models="emit('refreshModels')"
-        @workspace-authorized="emit('workspaceAuthorized')"
+        @save="emit('workbenchDefaultsSaved', $event)"
+        @notify="emit('notify', $event)"
       />
 
       <SettingsSkillsTab

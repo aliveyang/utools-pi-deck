@@ -93,8 +93,8 @@ function createRunner(deps = {}) {
       if (onSettled) onSettled()
     }
     const base = {
-      groupId: (opts && opts.groupId) || '',
-      groupName: (opts && opts.groupName) || '',
+      groupId: (opts && (opts.projectKey || opts.groupId)) || '',
+      groupName: (opts && (opts.projectName || opts.groupName)) || '',
       cwd: (opts && opts.cwd) || '',
       perm: toolSummary(opts && opts.tool),
       promptPreview: (opts && opts.promptPreview) || '',

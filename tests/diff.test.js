@@ -44,12 +44,21 @@ describe('parseUnifiedPatch', () => {
     expect(p.deletions).toBe(0)
   })
 
-  it('识别二进制与截断提示', () => {
+  it('识别二进制与两种截断提示', () => {
     expect(parseUnifiedPatch('Binary files a/x.png and b/x.png differ').binary).toBe(true)
     const p = parseUnifiedPatch('@@ -1,1 +1,1 @@\n-a\n+b\n…（diff 已截断）')
     expect(p.truncated).toBe(true)
     expect(p.note).toContain('截断')
     expect(p.additions).toBe(1)
+    const long = parseUnifiedPatch('@@ -1,1 +1,1 @@\n-a\n+b\n…（文件较长，diff 已截断）')
+    expect(long.truncated).toBe(true)
+    expect(long.note).toContain('文件较长')
+  })
+
+  it('未跟踪内容行以 ++/-- 开头不会被误当文件头', () => {
+    const p = parseUnifiedPatch('+++ 这是正文\n+第一行\n+-- 这也是正文')
+    expect(p.hunks).toHaveLength(1)
+    expect(p.hunks[0].rows.map(r => r.text)).toEqual(['++ 这是正文', '第一行', '-- 这也是正文'])
   })
 
   it('忽略 \\ No newline 标记与文件头', () => {

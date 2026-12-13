@@ -1,6 +1,6 @@
 <script setup>
 // 工作区文件面板：目录树 + 原地编辑（sha256 乐观锁）+ 新建/重命名/删除/导入 + Worktree 信息
-import { ref, computed, nextTick, onMounted, onUnmounted } from 'vue'
+import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue'
 import Icon from './Icon.vue'
 import { formatText } from '../format.js'
 import { fmtSize } from '../constants.js'
@@ -21,6 +21,10 @@ const renaming = ref('')
 const renameValue = ref('')
 const deleting = ref('')
 const permanentAsk = ref('')
+const permanentCancelRef = ref(null)
+watch(permanentAsk, v => {
+  if (v) nextTick(() => { const el = permanentCancelRef.value; if (el) el.focus() })
+})
 const importConflicts = ref(null)
 const importedPaths = ref([])
 const dragDepth = ref(0)
@@ -326,7 +330,7 @@ async function forceRemoveWorktree(path) {
           <span v-if="permanentAsk === e.path" class="ft-perm">
             <span>回收站不可用</span>
             <button class="btn-xs danger" @click.stop="confirmPermanent(e.path)">永久删除</button>
-            <button class="btn-xs" @click.stop="permanentAsk = ''">取消</button>
+            <button class="btn-xs" ref="permanentCancelRef" @click.stop="permanentAsk = ''">取消</button>
           </span>
         </div>
       </div>

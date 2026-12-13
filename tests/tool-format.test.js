@@ -109,7 +109,7 @@ describe('formatUsageLine', () => {
       input: 1200, output: 567, reasoning: 0, cacheRead: 8900, cacheWrite: 12,
       cost: { total: 0.0036 },
     }
-    expect(formatUsageLine(usage, { durationMs: 12000 })).toBe('↑1.2k ↓567 R8.9k W12 $0.0036 12s')
+    expect(formatUsageLine(usage, { durationMs: 12000 })).toBe('↑1.2k ↓567 R8.9k W12 $0.0036 · 12s')
   })
 
   it('停止标记与零项省略', () => {

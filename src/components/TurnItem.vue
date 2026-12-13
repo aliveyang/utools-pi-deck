@@ -5,7 +5,7 @@ import { formatText } from '../format.js'
 import { extractSubagents } from '../utils.js'
 import {
   stripAnsi, toolInputPreview, extractScalarFields, extractWrittenFiles,
-  formatUsageLine, toolState,
+  formatUsageLine, toolState, shouldCollapseProcess,
 } from '../tool-format.js'
 import Icon from './Icon.vue'
 import SubagentCard from './SubagentCard.vue'
@@ -27,6 +27,7 @@ const emit = defineEmits([
 ])
 
 const thinkManualOpen = ref(null)
+const processOpen = ref(null)
 const gitOpen = ref(null)
 const toolExpandedMap = ref({})
 const brokenImageMap = ref({})
@@ -84,6 +85,7 @@ async function resolveLocalImages() {
 
 function resetFoldState() {
   thinkManualOpen.value = null
+  processOpen.value = null
   gitOpen.value = null
   toolExpandedMap.value = {}
   brokenImageMap.value = {}
@@ -106,6 +108,16 @@ const thinkOpen = computed(() => {
   if (thinkManualOpen.value !== null) return thinkManualOpen.value
   return props.running && props.isLast
 })
+
+// 过程折叠：有正文时默认收起思考与工具；报错/中止且无正文时保持展开，避免隐藏排查线索
+const processFoldable = computed(() => !!(props.msg && ((props.msg.tools && props.msg.tools.length) || props.msg.thinking)))
+const processCollapsed = computed(() => {
+  if (processOpen.value !== null) return !processOpen.value
+  return shouldCollapseProcess(props.msg, props.running && props.isLast)
+})
+function toggleProcess() {
+  processOpen.value = processCollapsed.value
+}
 
 const writtenFiles = computed(() => extractWrittenFiles(props.msg.tools))
 
@@ -224,6 +236,12 @@ const typingText = () => props.runPhase === 'spawning' ? '正在启动引擎…'
     <template v-else>
       <div class="turn-gutter gutter-ai"><Icon name="pi" :size="variant === 'classic' ? 13 : 11" :stroke="variant === 'classic' ? 1.8 : 1.9" /></div>
       <div class="turn-body">
+        <button v-if="processFoldable" class="pill process-pill" :class="{ open: !processCollapsed }" @click="toggleProcess">
+          <Icon name="chevronDown" :size="10" class="pill-chev" />
+          <span>过程</span>
+          <span v-if="running && isLast" class="pill-live">进行中</span>
+        </button>
+        <div v-if="!processCollapsed" class="process-body">
         <button v-if="msg.thinking" class="pill" :class="{ open: thinkOpen }" @click="toggleThink">
           <Icon name="chevronDown" :size="10" class="pill-chev" />
           <span>思考</span>
@@ -251,6 +269,7 @@ const typingText = () => props.runPhase === 'spawning' ? '正在启动引擎…'
               <button v-if="t.name === 'bash' && t.result !== undefined" class="btn-xs analyze-btn" @click="emit('analyze', t)">发给 pi 分析</button>
             </div>
           </div>
+        </div>
         </div>
 
         <SubagentCard
@@ -328,6 +347,8 @@ const typingText = () => props.runPhase === 'spawning' ? '正在启动引擎…'
 
 /* 结构化工具卡片 */
 .tool-group { display: flex; flex-direction: column; gap: 4px; margin: 0 0 8px; }
+.process-body { display: contents; }
+.process-pill { margin-bottom: 6px; }
 .tool-card { border: 1px solid var(--line); border-radius: 7px; background: var(--surface); overflow: hidden; }
 .tool-card.ok { border-color: var(--ok-line); }
 .tool-card.running { border-color: var(--line-2); }
@@ -337,7 +358,7 @@ const typingText = () => props.runPhase === 'spawning' ? '正在启动引擎…'
 .t-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; }
 .t-dot.ok { background: var(--ok); }
 .t-dot.err { background: var(--danger); }
-.t-dot.run { background: var(--accent); animation: t-pulse 1.2s infinite; }
+.t-dot.run { background: var(--ink-3); animation: t-pulse 1.2s infinite; }
 @keyframes t-pulse { 0%, 100% { opacity: .35 } 50% { opacity: 1 } }
 .t-name { font-family: var(--mono); font-weight: 600; color: var(--ink); flex: none; }
 .t-target { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); font-size: 11px; color: var(--ink-2); }

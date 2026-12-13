@@ -187,7 +187,7 @@ export function formatUsageLine(usage, opts) {
   const cost = fmtCost(u.cost && u.cost.total)
   if (cost) parts.push(cost)
   const dur = fmtDuration(o.durationMs)
-  if (dur) parts.push(dur)
+  if (dur) parts.push(parts.length ? '· ' + dur : dur)
   if (!parts.length) return ''
   return (o.aborted ? '已停止 · ' : '') + parts.join(' ')
 }

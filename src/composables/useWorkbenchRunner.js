@@ -1,12 +1,12 @@
 // 工作台运行调度、流式输出缓冲、审批门交互、分叉/复制、插话与上下文压缩
 import { ref, computed } from 'vue'
-import { TOOL_PRESETS } from '../groups.js'
+import { TOOL_PRESETS } from '../workbench-presets.js'
+import { buildWorkbenchTool, saveLastChoice, resolveNewSessionConfig } from '../workbench-config.js'
 import { isRiskyTool, activeRiskSummary, parseApprovalTitle, PI_INSTALL_CMD } from '../constants.js'
 import { extractSubagents } from '../utils.js'
 import { createSession, updateSession, listSessions, titleFromText, newMsgId, branchTitle } from '../sessions.js'
 
-function truncateToolResult(val) {
-  if (val == null) return val
+function truncateToolResult(val) {  if (val == null) return val
   const MAX = 16000
   if (typeof val === 'string') return val.length > MAX ? val.slice(0, MAX) + '\n…（输出过长已截断）' : val
   try {
@@ -20,23 +20,36 @@ function truncateToolResult(val) {
 }
 
 function buildPromptText(g, userText) {
-  let prefix = (g.prompt && g.prompt.trim()) ? g.prompt.trim() : ''
-  const lang = (g.targetLang || '').trim()
-  if (lang === '中英互译') prefix += '\n目标语言：若输入主要为中文则译为英文，若为外文则译为中文。'
-  else if (lang) prefix += `\n目标语言：${lang}`
+  const prefix = (g && g.prompt && g.prompt.trim()) ? g.prompt.trim() : ''
   return prefix
     ? `${prefix}\n\n---\n\n${userText || '请处理上方附带的内容。'}`
     : (userText || '请描述这张图片。')
 }
 
 export function useWorkbenchRunner({
-  mode, groups, activeId, activeGroup, activeQuickGroup,
+  mode, activeProject, workbenchDefaults, activeQuickGroup,
   currentSession, sessions, runStates, inputText, images, attachedFiles,
-  errorMsg, notifyEnabled, envInfo, skills, composerEl,
-  effectiveGroupCwd, prewarmActive, showToast, scrollChat, scrollChatThrottled,
+  errorMsg, notifyEnabled, envInfo, skills, composerEl, isPluginHidden,
+  prewarmActive, showToast, scrollChat, scrollChatThrottled,
   refreshSessionsKeep, resetPaging, clearActiveDraft, clearAttachments,
   waitPendingImageReads, installPi, restartEngineForConfig,
 }) {
+  function projectCwd() {
+    const p = activeProject && activeProject.value
+    if (p && p.cwd) return p.cwd
+    const c = currentSession.value && currentSession.value.config
+    return (c && c.cwd) || ''
+  }
+  function projectName() {
+    const p = activeProject && activeProject.value
+    return (p && p.name) || ''
+  }
+  function normPath(p) {
+    return String(p || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+  }
+  function pickOverride(ov, key, fallback) {
+    return Object.prototype.hasOwnProperty.call(ov || {}, key) && ov[key] !== '' ? ov[key] : fallback
+  }
   const contextInfo = ref(null)
   const compacting = ref(false)
   const showForkPicker = ref(false)
@@ -149,7 +162,14 @@ export function useWorkbenchRunner({
     if (pendingSessionRestart.has(sessionId)) {
       pendingSessionRestart.delete(sessionId)
       if (session && session.piSessionId && window.piBridge && window.piBridge.stopSessionRpc) {
-        try { window.piBridge.stopSessionRpc(session.piSessionId) } catch (_) {}
+        // 只有当前会话才用 prewarmActive（其 flags 取自 currentSession）；后台会话直接回收，
+        // 下次发送时按其自身预设重新拉起，避免用错会话的工具/审批策略占用同一 session-id。
+        const isCurrentSession = !!(currentSession.value && currentSession.value.id === sessionId)
+        Promise.resolve()
+          .then(() => window.piBridge.stopSessionRpc(session.piSessionId))
+          .catch(() => {})
+          .then(() => (isCurrentSession ? prewarmActive(session.piSessionId) : null))
+          .catch(() => {})
       }
     }
     pendingApprovals.value = pendingApprovals.value.filter(a => a.sessionId !== sessionId)
@@ -168,7 +188,7 @@ export function useWorkbenchRunner({
     if (session && session.mode === 'workbench' && state.gitSnapshot && state.assistant &&
         window.piBridge && window.piBridge.gitSummary) {
       const assistant = state.assistant
-      const gitCwd = state.cwd || effectiveGroupCwd(activeGroup.value)
+      const gitCwd = state.cwd || projectCwd()
       Promise.resolve()
         .then(() => window.piBridge.gitSummary(gitCwd, state.gitSnapshot))
         .then(summary => {
@@ -225,64 +245,57 @@ export function useWorkbenchRunner({
     return out.reverse()
   })
 
-  function toolForSend(g) {
-    const src = (g && g.tool) || TOOL_PRESETS.read
-    const t = {
-      ...src,
-      list: (src.list || []).slice(),
-      mcpServers: src.mcpServers || '',
-      skillNames: (src.skillNames || []).slice(),
-    }
+  function toolForSession(session) {
+    const s = session || currentSession.value
+    const ov = (s && s.overrides) || {}
+    const d = (workbenchDefaults && workbenchDefaults.value) || {}
+    const preset = pickOverride(ov, 'toolPreset', d.toolPreset || 'read')
+    const t = buildWorkbenchTool({
+      ...d,
+      ...ov,
+      toolPreset: TOOL_PRESETS[preset] ? preset : (d.toolPreset || 'read'),
+      skills: pickOverride(ov, 'skills', d.skills),
+      mcp: pickOverride(ov, 'mcp', d.mcp),
+    })
     t.skillPaths = t.skills === 'some'
       ? (t.skillNames || []).map(n => (skills.value.find(x => x.name === n) || {}).dir).filter(Boolean)
       : []
     return t
   }
-
-  function toolForSession(session, g) {
-    const ov = (session && session.overrides) || {}
-    // 会话级权限预设优先于项目/分组预设；未选择时沿用分组工具
-    const base = (ov.toolPreset && TOOL_PRESETS[ov.toolPreset]) ? TOOL_PRESETS[ov.toolPreset] : (g && g.tool)
-    const t = {
-      ...(base || TOOL_PRESETS.read),
-      list: ((base && base.list) || []).slice(),
-      mcpServers: (base && base.mcpServers) || '',
-      skillNames: ((base && base.skillNames) || []).slice(),
-    }
-    if (ov.skills === 'off') t.skills = 'off'
-    else if (ov.skills === 'all') t.skills = 'all'
-    if (ov.mcp === 'off') t.mcp = 'off'
-    else if (ov.mcp === 'all') t.mcp = 'all'
-    t.skillPaths = t.skills === 'some'
-      ? (t.skillNames || []).map(n => (skills.value.find(x => x.name === n) || {}).dir).filter(Boolean)
-      : []
-    return t
+  function modelForSession(session) {
+    const s = session || currentSession.value
+    const ov = (s && s.overrides) || {}
+    const d = (workbenchDefaults && workbenchDefaults.value) || {}
+    return ov.model || (s && s.config && s.config.model) || d.model || ''
   }
-  function modelForSession(session, g) {
-    const ov = (session && session.overrides) || {}
-    return ov.model || (g && g.model) || ''
-  }
-  function thinkingForSession(session, g) {
-    const ov = (session && session.overrides) || {}
-    return ov.thinking || (g && g.thinking) || ''
+  function thinkingForSession(session) {
+    const s = session || currentSession.value
+    const ov = (s && s.overrides) || {}
+    const d = (workbenchDefaults && workbenchDefaults.value) || {}
+    return ov.thinking || (s && s.config && s.config.thinking) || d.thinking || ''
   }
   function approvalModeForSession(session) {
     const ov = (session && session.overrides) || {}
-    return ['standard', 'auto-edit', 'yolo'].includes(ov.approvalMode) ? ov.approvalMode : 'standard'
+    const d = (workbenchDefaults && workbenchDefaults.value) || {}
+    if (['standard', 'auto-edit', 'yolo'].includes(ov.approvalMode)) return ov.approvalMode
+    return ['standard', 'auto-edit', 'yolo'].includes(d.approvalMode) ? d.approvalMode : 'standard'
   }
   function flagsForSession(session) {
     const s = session || currentSession.value
     return {
-      tool: toolForSession(s, activeGroup.value),
+      tool: toolForSession(s),
       sessionId: (s && s.piSessionId) || '',
       approvalMode: approvalModeForSession(s),
     }
   }
-  function snapshotConfig(g) {
+  function snapshotConfig() {
+    const d = (workbenchDefaults && workbenchDefaults.value) || {}
     return {
-      prompt: g.prompt || '', model: g.model || '', thinking: g.thinking || '',
-      cwd: effectiveGroupCwd(g), targetLang: g.targetLang || '',
-      tool: toolForSend(g),
+      prompt: d.prompt || '',
+      model: modelForSession(currentSession.value),
+      thinking: thinkingForSession(currentSession.value),
+      cwd: projectCwd(),
+      tool: toolForSession(currentSession.value),
     }
   }
 
@@ -291,7 +304,7 @@ export function useWorkbenchRunner({
     if (!s || s.mode !== 'workbench') return
     if (!window.piBridge || !window.piBridge.cancelSubagent) return showToast('当前环境不支持取消子代理')
     const st = runStates.get(s.id)
-    window.piBridge.cancelSubagent((st && st.cwd) || effectiveGroupCwd(activeGroup.value), (st && st.flags) || flagsForSession(s))
+    window.piBridge.cancelSubagent((st && st.cwd) || projectCwd(), (st && st.flags) || flagsForSession(s))
       .then(() => showToast('已中止本轮运行（含子代理）'))
       .catch(e => showToast('取消失败：' + String((e && e.message) || e)))
   }
@@ -305,7 +318,7 @@ export function useWorkbenchRunner({
     const sid = s.id
     try {
       const data = await window.piBridge.workbenchCommand(
-        effectiveGroupCwd(activeGroup.value),
+        projectCwd(),
         flagsForSession(s),
         'get_session_stats', {},
       )
@@ -339,7 +352,7 @@ export function useWorkbenchRunner({
     compacting.value = true
     try {
       const r = await window.piBridge.workbenchCommand(
-        effectiveGroupCwd(activeGroup.value),
+        projectCwd(),
         flagsForSession(s),
         'compact', {},
       )
@@ -361,7 +374,7 @@ export function useWorkbenchRunner({
     const st = runStates.get(s.id)
     try {
       await window.piBridge.workbenchCommand(
-        (st && st.cwd) || effectiveGroupCwd(activeGroup.value),
+        (st && st.cwd) || projectCwd(),
         (st && st.flags) || flagsForSession(s),
         'steer', { message: text },
       )
@@ -395,7 +408,7 @@ export function useWorkbenchRunner({
     forkLoading.value = true
     forkMessages.value = []
     try {
-      const r = await window.piBridge.workbenchCommand(effectiveGroupCwd(activeGroup.value), flagsForSession(s), 'get_fork_messages', {})
+      const r = await window.piBridge.workbenchCommand(projectCwd(), flagsForSession(s), 'get_fork_messages', {})
       forkMessages.value = Array.isArray(r && r.messages) ? r.messages : []
     } catch (e) {
       showForkPicker.value = false
@@ -409,11 +422,11 @@ export function useWorkbenchRunner({
     const s = targetSession || currentSession.value
     if (!s) throw new Error('当前会话不存在')
     const oldPiId = s.piSessionId
-    const cwd = targetCwd !== undefined ? targetCwd : effectiveGroupCwd(activeGroup.value)
+    const cwd = targetCwd !== undefined ? targetCwd : projectCwd()
     const state = await window.piBridge.workbenchCommand(cwd, flagsForSession(s), 'get_state', {})
     const newId = state && state.sessionId ? String(state.sessionId) : ''
     if (!newId) throw new Error('未能获取新会话 ID')
-    const next = createSession(s.groupId || activeId.value, { ...(s.config || {}) }, { mode: 'workbench' })
+    const next = createSession(s.projectKey || (activeProject.value && activeProject.value.key) || '', { ...(s.config || {}), cwd }, { mode: 'workbench' })
     let messages = (s.messages || []).map(m => ({ ...m }))
     let truncated = false
     if (label === '分叉' && sourceMsg) {
@@ -444,11 +457,11 @@ export function useWorkbenchRunner({
     next.title = branchTitle(s.title || '工作台会话', taken)
     updateSession(next.id, {
       piSessionId: newId, messages, overrides, title: next.title,
-      config: { ...(s.config || {}) },
+      config: { ...(s.config || {}), cwd },
     })
     currentSession.value = next
     sessions.value = mode.value === 'workbench'
-      ? listSessions({ mode: 'workbench', groupId: activeId.value })
+      ? listSessions({ mode: 'workbench' })
       : sessions.value
     resetPaging()
     showForkPicker.value = false
@@ -462,7 +475,7 @@ export function useWorkbenchRunner({
   async function doFork(msg) {
     const s = currentSession.value
     if (!s || forking.value) return
-    const cwd = effectiveGroupCwd(activeGroup.value)
+    const cwd = projectCwd()
     forking.value = true
     try {
       await window.piBridge.workbenchCommand(cwd, flagsForSession(s), 'fork', { entryId: msg && msg.entryId })
@@ -480,7 +493,7 @@ export function useWorkbenchRunner({
       return showToast('请在会话空闲时操作')
     }
     if (cloning.value) return
-    const cwd = effectiveGroupCwd(activeGroup.value)
+    const cwd = projectCwd()
     cloning.value = true
     try {
       await window.piBridge.workbenchCommand(cwd, flagsForSession(s), 'clone', {})
@@ -529,7 +542,7 @@ export function useWorkbenchRunner({
           ? rec.options
           : ['允许本次', '本会话允许同类', '本会话完全放行', '拒绝']),
       sessionId: sessionId || '',
-      cwd: (state && state.cwd) || effectiveGroupCwd(activeGroup.value),
+      cwd: (state && state.cwd) || projectCwd(),
       sessionTitle: (state && state.session && state.session.title) || '',
       createdAt: Date.now(),
       expiresAt: Date.now() + 5 * 60 * 1000,
@@ -537,19 +550,29 @@ export function useWorkbenchRunner({
     pendingApprovals.value.push(item)
     if (state) state.phase = 'awaiting_approval'
     // 后台隐藏且等待超过 3s 才提醒；同一会话 30s 内不重复打扰
-    const sid = sessionId || '__global'
-    setTimeout(() => {
-      try {
-        if (!notifyEnabled.value || typeof document === 'undefined' || !document.hidden) return
-        if (!pendingApprovals.value.some(a => a.id === item.id)) return
+    setTimeout(() => { notifyPendingApprovals() }, 3000)
+  }
+
+  // 插件隐藏到后台（onPluginOut(false) / document.hidden）时补发审批提醒
+  function notifyPendingApprovals() {
+    try {
+      if (!notifyEnabled.value) return
+      const hidden = (isPluginHidden && isPluginHidden()) ||
+        (typeof document !== 'undefined' && document.hidden)
+      if (!hidden) return
+      const now = Date.now()
+      for (const item of pendingApprovals.value.slice()) {
+        if (!item || now - (Number(item.createdAt) || 0) < 3000) continue
+        if (!pendingApprovals.value.some(a => a.id === item.id)) continue
+        const sid = item.sessionId || '__global'
         const last = lastApprovalNotifyAt.get(sid) || 0
-        if (Date.now() - last < 30000) return
-        lastApprovalNotifyAt.set(sid, Date.now())
+        if (now - last < 30000) continue
+        lastApprovalNotifyAt.set(sid, now)
         if (window.utools && window.utools.showNotification) {
           window.utools.showNotification('PiDeck 等待审批：' + String(item.title).slice(0, 60))
         }
-      } catch (_) {}
-    }, 3000)
+      }
+    } catch (_) {}
   }
 
   function resolveApproval(choice, target) {
@@ -563,7 +586,7 @@ export function useWorkbenchRunner({
     try {
       ok = window.piBridge.respondExtensionUi(item.id, payload, {
         sessionId: item.sessionId,
-        cwd: item.cwd || effectiveGroupCwd(activeGroup.value),
+        cwd: item.cwd || projectCwd(),
         tool: item.tool || '',
         title: item.title,
         decision: choice,
@@ -574,7 +597,7 @@ export function useWorkbenchRunner({
     if (state && state.phase === 'awaiting_approval') state.phase = 'generating'
   }
 
-  const riskSummaryText = computed(() => activeRiskSummary(toolForSession(currentSession.value, activeGroup.value)))
+  const riskSummaryText = computed(() => activeRiskSummary(toolForSession(currentSession.value)))
 
   function resetSessionRisk() {
     sessionRiskConfirmed.value = false
@@ -597,10 +620,10 @@ export function useWorkbenchRunner({
     }
     const assistant = session.messages[session.messages.length - 1]
     const state = newRunState(session, assistant)
-    state.cwd = effectiveGroupCwd(g)
+    state.cwd = projectCwd()
     // 运行期固定的进程参数：中途改审批/工具预设只影响下一次 spawn，插话/中止仍用当前进程
     state.flags = {
-      tool: toolForSession(session, g),
+      tool: toolForSession(session),
       sessionId: session.piSessionId || '',
       approvalMode: approvalModeForSession(session),
     }
@@ -609,16 +632,16 @@ export function useWorkbenchRunner({
     composerEl.value && composerEl.value.focusInput()
 
     try {
-      const model = modelForSession(session, g)
-      const thinking = thinkingForSession(session, g)
-      const tool = toolForSession(session, g)
+      const model = modelForSession(session)
+      const thinking = thinkingForSession(session)
+      const tool = toolForSession(session)
       const handle = window.piBridge.run(
         {
           prompt, model, thinking, cwd: g.cwd || '', files: sendFiles,
           sessionId: session.piSessionId,
           tool,
-          groupId: session.groupId || activeId.value,
-          groupName: ((groups.value.find(x => x.id === session.groupId) || activeGroup.value) || {}).name || '',
+          projectKey: session.projectKey || (activeProject.value && activeProject.value.key) || '',
+          projectName: projectName(),
           promptPreview,
           hasLocalHistory: hadHistory,
           requireRpc: true,
@@ -728,13 +751,22 @@ export function useWorkbenchRunner({
         errorMsg.value = 'preload 桥未加载，需在 uTools 中运行'
         return
       }
-      const targetCwd = effectiveGroupCwd(activeGroup.value)
+      const targetCwd = projectCwd()
       if (targetCwd && window.piBridge.isWorkspaceApproved && !window.piBridge.isWorkspaceApproved(targetCwd)) {
         errorMsg.value = `工作目录「${targetCwd}」尚未在本机授权，请点击顶部目录或设置中的「选择」重新授权`
         showToast('工作目录尚未在本机授权，请重新选择')
         return
       }
-      if (isRiskyTool(toolForSession(currentSession.value, activeGroup.value)) && !sessionRiskConfirmed.value) {
+      const cur = currentSession.value
+      const curCwd = cur && (cur.cwd || (cur.config && cur.config.cwd))
+      if (!cur || cur.mode !== 'workbench' || (curCwd && normPath(curCwd) !== normPath(targetCwd))) {
+        const { config: newConfig, overrides } = resolveNewSessionConfig(targetCwd)
+        currentSession.value = createSession((activeProject.value && activeProject.value.key) || '', newConfig, { mode: 'workbench', overrides })
+        sessions.value = listSessions({ mode: 'workbench' })
+        resetPaging()
+        resetSessionRisk()
+      }
+      if (isRiskyTool(toolForSession(currentSession.value)) && !sessionRiskConfirmed.value) {
         pendingRegenerate = false
         pendingRiskConfirm.value = true
         return
@@ -743,7 +775,7 @@ export function useWorkbenchRunner({
       const userText = inputText.value.trim()
       const outImages = [...images.value]
       const outFiles = [...attachedFiles.value]
-      const g = snapshotConfig(activeGroup.value)
+      const g = snapshotConfig()
 
       const sendFiles = [...outFiles]
       const imagePaths = []
@@ -758,11 +790,6 @@ export function useWorkbenchRunner({
         }
       }
 
-      if (!currentSession.value || currentSession.value.groupId !== activeId.value || currentSession.value.mode !== 'workbench') {
-        currentSession.value = createSession(activeId.value, g, { mode: 'workbench' })
-        sessions.value = listSessions({ mode: 'workbench', groupId: activeId.value })
-        resetPaging()
-      }
       const session = currentSession.value
       if (runStates.has(session.id)) return
       const hadHistory = session.messages.length > 0
@@ -805,7 +832,7 @@ export function useWorkbenchRunner({
     }
     if (runStates.has(session.id) || sending) return
     if (!window.piBridge || !window.piBridge.run) return
-    const targetCwd = effectiveGroupCwd(activeGroup.value)
+    const targetCwd = projectCwd()
     if (targetCwd && window.piBridge.isWorkspaceApproved && !window.piBridge.isWorkspaceApproved(targetCwd)) {
       errorMsg.value = `工作目录「${targetCwd}」尚未在本机授权，请点击顶部目录或设置中的「选择」重新授权`
       showToast('工作目录尚未在本机授权，请重新选择')
@@ -817,7 +844,7 @@ export function useWorkbenchRunner({
       if (msgs[i] && msgs[i].role === 'user') { userIdx = i; break }
     }
     if (userIdx < 0) return
-    if (isRiskyTool(toolForSession(session, activeGroup.value)) && !sessionRiskConfirmed.value) {
+    if (isRiskyTool(toolForSession(session)) && !sessionRiskConfirmed.value) {
       pendingRegenerate = true
       pendingRiskConfirm.value = true
       return
@@ -828,7 +855,7 @@ export function useWorkbenchRunner({
       ...(Array.isArray(userMsg.filePaths) ? userMsg.filePaths : []),
       ...(Array.isArray(userMsg.imagePaths) ? userMsg.imagePaths : []),
     ].filter(Boolean))]
-    const g = snapshotConfig(activeGroup.value)
+    const g = snapshotConfig()
 
     sending = true
     try {
@@ -902,6 +929,7 @@ export function useWorkbenchRunner({
     }
     s.overrides = next
     updateSession(s.id, { overrides: next })
+    saveLastChoice(patch)
     if (runStates.has(s.id)) {
       // 会话运行中不立即杀进程：记录待重启，收口后再 stopSessionRpc
       pendingSessionRestart.add(s.id)
@@ -911,10 +939,18 @@ export function useWorkbenchRunner({
     try {
       if (window.piBridge && window.piBridge.stopSessionRpc) window.piBridge.stopSessionRpc(s.piSessionId)
     } catch (_) {}
+    // 切参数必须用同一 session-id 立即重建 RPC，避免下一次发送才启动、也避免旧进程残留临时授权
+    if (s.piSessionId && window.piBridge && window.piBridge.prewarmRpc) {
+      Promise.resolve()
+        .then(() => (window.piBridge.stopSessionRpc ? window.piBridge.stopSessionRpc(s.piSessionId) : null))
+        .catch(() => {})
+        .then(() => prewarmActive(s.piSessionId))
+        .catch(() => {})
+    }
     if (patch && patch.approvalMode === 'yolo') showToast('已切换为「完全自主（免审批）」；工具执行仍写入本机审计')
     else if (patch && patch.approvalMode === 'auto-edit') showToast('已切换为「自动放行编辑」：edit/write 免审批，Shell/MCP 仍需确认')
     else if (patch && Object.prototype.hasOwnProperty.call(patch, 'approvalMode')) showToast('已恢复「标准审批」')
-    else showToast('会话参数已更新')
+    else showToast('会话参数已更新，临时授权已重置，请重新审批')
   }
 
   function approvalGranted(mode) {
@@ -945,7 +981,7 @@ export function useWorkbenchRunner({
     if (patch && patch.mcp === 'all') {
       sessionConfirm.value = {
         title: '确认启用全部 MCP 工具？',
-        message: '本会话将加载所有已配置的 MCP 服务器工具（不受分组白名单限制），可能执行本地命令或访问网络。',
+        message: '本会话将加载所有已配置的 MCP 服务器工具，可能执行本地命令或访问网络。',
         detail: [`会话：${s.title || '未命名'}`, '范围：当前会话'],
         patch,
       }
@@ -1001,7 +1037,7 @@ export function useWorkbenchRunner({
     currentQueuePosition, currentWidgets, piCapabilities, currentChangeMsg, currentSubagents,
     riskSummaryText, newRunState, scheduleRunFlush, finalizeRun, notifyBackground,
     flagsForSession, toolForSession, approvalModeForSession, cancelSubagent, refreshContextStats, compactSession,
-    openForkPicker, doFork, cloneCurrent, resolveApproval,
+    openForkPicker, doFork, cloneCurrent, resolveApproval, notifyPendingApprovals,
     resetSessionRisk, cancelRiskSend, wasPendingRegenerate,
     sendWorkbench, regenerateWorkbench, cancel, cancelAllRuns,
     onSessionOverride, requestInstallPi, confirmSessionOverride, onConfigSaved,

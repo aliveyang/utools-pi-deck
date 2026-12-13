@@ -20,6 +20,7 @@
   --warn-soft: #fbf4e9;
   --warn-line: #eddcc0;
   --warn-ink: #7a4a10;
+  --ok: #2f8f5f;
   --ok-soft: #edf5f0;
   --ok-line: #cde3d7;
   --measure: 680px;
@@ -50,6 +51,7 @@
     --warn-soft: #241c11;
     --warn-line: #453722;
     --warn-ink: #e3bd88;
+    --ok: #5fc48d;
     --ok-soft: #12241c;
     --ok-line: #24452f;
   }

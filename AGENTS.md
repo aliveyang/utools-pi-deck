@@ -28,22 +28,27 @@ PiDeck/
 │  ├─ quick-config.cjs     # 快速模式供应商配置（本机 quick.json，Key 只进不出）
 │  ├─ quick-api.cjs        # OpenAI 兼容流式对话/模型列表/生图（Node 内置 http）
 │  ├─ workbench-store.cjs  # 工作台会话全文与索引（本机插件数据目录，不同步；写入失败时使用 recovery/）
+│  ├─ workbench-api.cjs    # 工作台会话/UI 状态桥接封装（授权过滤 + 删除审计，注入 store 与校验函数）
+│  ├─ workspace-api.cjs    # 工作区文件桥接封装（只注入白名单校验，读写由 workspace-fs 完成）
 │  ├─ git-tools.cjs        # Git 快照与本轮 diff（只读，不提供回滚；非 Git 目录返回 notGit）
 │  ├─ audit.cjs            # 本地脱敏操作审计（getPluginLocalDataPath()/audit 按天 JSONL）
 │  ├─ config.cjs           # ~/.pi/agent/{settings,models}.json 读写（密钥不回传渲染层）
 │  ├─ mcp-store.cjs        # MCP 配置读写（~/.pi/agent/mcp.json 与 <cwd>/.pi/mcp.json，stdio 启动器白名单）
 │  └─ local-store.cjs      # 本地临时缓存、本机配置/状态、临时图片落盘/清理、安全校验
 ├─ src/                    # Vue 3 + Vite 前端界面层
-│  ├─ App.vue              # 主面板协调层（双模式路由、按会话运行态、审批与 diff）
+│  ├─ App.vue              # 薄壳：组件注册 + 模板（业务壳层在 composables/usePideckApp.js）
 │  ├─ constants.js         # 全局共享常量与风险判定纯函数
 │  ├─ storage.js           # 存储分级封装（dbStorage 仅存用户数据；缓存走本地目录）
-│  ├─ groups.js            # 工作台分组与工具权限模型
-│  ├─ quick/               # 快速模式分组模型（与工作台分组隔离）
+│  ├─ workbench-presets.js # 工作台四档工具权限预设（纯文本/只读/可编辑/完整）
+│  ├─ workbench-config.js  # 工作台默认配置（pideck.wb.presets.v1）与新会话继承
+│  ├─ project-key.js       # 项目键（cwd 归一化，工作台以项目为唯一归属）
+│  ├─ drafts.js            # 本机草稿缓存（pideck.drafts.v1）
+│  ├─ quick/               # 快速模式分组模型（与工作台项目完全隔离）
 │  ├─ sessions.js          # 双模式会话：快速走 dbStorage，工作台走本机会话文件
 │  ├─ format.js            # 先转义后渲染的轻量 Markdown → HTML
 │  ├─ dev-bridge.js        # 无 uTools 时的浏览器预览 mock 桥（与 preload 对齐）
 │  ├─ components/          # UI 组件（含 ModeSwitch/QuickImageComposer/WorkbenchBar/ForkPicker）
-│  └─ composables/         # 组合式状态（usePiEnv / usePrefs / useToast / useConfirm / useSessionFilter）
+│  └─ composables/         # 组合式状态（usePideckApp / usePiEnv / usePrefs / useToast / useConfirm / useSessionFilter）
 ├─ tests/                  # Vitest 单元测试
 ├─ .agents/skills/         # 项目级 AI 开发与审核自检 Skills
 │  ├─ utools-plugin-dev/
@@ -121,8 +126,8 @@ PiDeck/
    - `shared/config.cjs` 仅向渲染层回传 `hasKey` / `keyKind`，绝不回传 `apiKey` 原文，并禁止在界面配置中保存 `!` 开头的命令型凭证。
    - `shared/pi-core.cjs` 拼装 CLI 参数时，选项值禁止以 `-` 开头，`sessionId` / `mcpServers` / `skillPaths` 做严格白名单校验，所有用户输入置于 `--` 之后。
 5. **高风险工具最小默认权限与确认**：
-   - 默认分组均为「纯文本」或「只读」，`tool.trust` 默认为 `false`（默认传 `--no-approve`，不自动批准项目级 `.pi` 配置）。
-   - 分组设置页新增开启 `edit`/`write`/`bash`/`powershell` 或 `trust` 时需两步确认，并在 UI 标红提示；会话首次触发含高风险权限（含 MCP 与「扩展」开关）的发送前，须在输入区上方弹出确认条让用户确认生效权限与工作区目录。
+   - 工作台不再有分组：默认会话权限为「只读」预设，`tool.trust` 默认为 `false`（默认传 `--no-approve`，不自动批准项目级 `.pi` 配置）。
+   - 设置 → 工作台 → **默认配置** 开启 `edit`/`write`/`bash`/`powershell` 或 `trust` 时需两步确认并标红；会话首次触发含高风险权限（含 MCP 与「扩展」开关）的发送前，须在输入区上方弹出确认条让用户确认生效权限与工作区目录。
    - 工作台运行时必须通过 `--extension extensions/pideck-approval.js` 加载审批门；每个高风险工具调用提供「允许本次 / 本会话允许同类 / 本会话完全放行 / 拒绝」四档，**不提供跨会话的全局“总是允许”记忆**。审批是 UX 护栏，不是 OS 级沙箱。审批门覆盖 `edit` / `write` / `bash` / `powershell` 与 MCP 工具（`codemode` / `mcp__*`），`edit` / `write` 视为同类；`run()` / `prewarmRpc()` / `workbenchCommand()` 在需要审批的权限已开启而审批门扩展缺失时必须拒绝（fail-closed）。
    - 审批策略三档：`standard`（逐次审批，默认）、`auto-edit`（自动放行编辑/写入，命令仍需审批）、`yolo`（完全自主免审批）。切换到 `auto-edit` / `yolo` 以及会话级「可编辑 / 完整」权限预设必须经 UI 明确确认并标红；**preload 仅在检测到真实用户手势（`navigator.userActivation.isActive`）后为 `auto-edit` / `yolo` 发放本次插件进程内有效的票据，`run()` 与 `steer` / `follow_up` 无票据一律拒绝**；即使完全自主，每次工具调用与文件改动仍由 `runner.cjs` / `workspace-fs.cjs` 写入本机审计。
    - 自定义技能目录只能通过原生 `pickSkillDir()` 登记并写入本机 `config.json` 的 `approvedSkillDirs`，渲染层不得直接追加路径；移除只删登记项，不删磁盘文件。
@@ -131,7 +136,7 @@ PiDeck/
    - `workbenchCommand` 仅允许白名单命令（`get_session_stats` / `compact` / `get_fork_messages` / `fork` / `clone` / `steer` / `follow_up` / `abort` / `set_session_name` / `get_state` / `get_tree` / `navigate_tree`），`sessionId` 必须匹配 `PI_SESSION_ID_RE`；**禁止提供 `bash` 等任意命令执行通道（uTools 审核 2.2）**：输入框首字符 `!` 触发的命令改为普通用户消息交给 pi 的 `bash` 工具执行，并由审批门逐次确认（不进入 preload 的 RPC 白名单）；`navigate_tree` 的节点参数只允许字符串/数字白名单字段；禁止渲染层注入任意进程 flags。
    - `wb*` 的会话 id 必须匹配 `s-[a-z0-9]{4,60}`，单会话写入上限 16 MB；`git*` 的 snapshot ref 只接受 7–64 位十六进制（兼容 SHA-1 / SHA-256 仓库），只提供快照与本轮 diff、不提供回滚；diff 涉及的路径必须经 `resolveWithin()` 落在已授权工作区内。
    - MCP 配置由 `shared/mcp-store.cjs` 直接读写 `~/.pi/agent/mcp.json` / `<cwd>/.pi/mcp.json`（名称、URL、命令与参数均校验，返回值隐去 env/headers）；`mcpListAsync` 只读取配置、不拉起进程，仅用户主动点击「测试连接」时 `mcpTestAsync` 执行固定的 `pi mcp list --json`（会实际启动已启用的服务器进程），不接受渲染层参数；stdio 的 `command` 仅允许已知启动器（npx / pnpm dlx / uvx / uv tool run / python / node / bun / bunx / deno / docker）且不得内联执行代码（`node -e` / `python -c` / `deno eval`）；该限制用于防止误配置，不是安全边界（启动器本身可运行任意包与镜像）。
-   - 内置扩展（`extensions/*.js`）保持明文可读；Plan/Todo/Subagent 仅在分组显式开启「扩展」时加载。
+   - 内置扩展（`extensions/*.js`）保持明文可读；Plan/Todo/Subagent 仅在工作台「默认配置」显式开启「扩展」时加载。
    - 工作区文件预览仅通过 `readWorkspaceFile(cwd, rel)` 读取已授权工作区内 ≤2 MB 的文本文件（>512 KB 仅返回前 512 KB 预览且 `editable:false`，>2 MB 拒绝；含 NUL 视为二进制并拒绝），不接受绝对路径；`revealWorkspacePath(cwd, rel)` 同样经 `resolveWithinRoot()` 的 realpath 校验，目录调用 `shellOpenPath`、文件仅调用 `shellShowItemInFolder`。本轮变更只统计快照之后的变化，快照前已存在的脏文件与未跟踪文件不得计入。
 7. **工作区文件读写（`shared/workspace-fs.cjs`）与 Git Worktree 边界**：
    - 新增的文件树/编辑器/新建/重命名/删除/导入全部走 `shared/workspace-fs.cjs`，渲染层只传 `cwd` + 工作区相对路径；`cwd` 必须命中 `preload.js` 的已授权工作区白名单（默认工作区或 `pickFolder` / `pickFiles` 登记目录），禁止绝对路径入参。
@@ -148,7 +153,7 @@ PiDeck/
 
 | 数据类别 | 存储机制 / API | 生命周期 | 账号云同步 | PiDeck 示例 |
 | --- | --- | --- | --- | --- |
-| **用户数据** | `utools.db` / `utools.dbStorage` | 长期 | **是** | 工作台分组配置（`pideck.groups.v1`）、快速分组（`pideck.quickGroups.v1`）、激活分组、用户偏好、快速会话索引与消息（`pideck.session.<id>` / `pideck.sessions.idx`） |
+| **用户数据** | `utools.db` / `utools.dbStorage` | 长期 | **是** | 工作台默认配置（`pideck.wb.presets.v1`：权限预设/审批策略/扩展/附加提示词）、快速分组（`pideck.quickGroups.v1`）、用户偏好、快速会话索引与消息（`pideck.session.<id>` / `pideck.sessions.idx`） |
 | **应用本地数据** | `utools.getPluginLocalDataPath()`（降级 `~/.pideck/`） | 长期（本机） | **否** | 工作台会话全文与索引（`workbench/`）、快速供应商配置与 Key（`quick.json`）、操作审计 JSONL（`audit/`）、本地引擎与路径覆盖配置（`config.json`）、高频草稿与迁移标记（`state.json`：`pideck.drafts.v1` / `pideck.wb.migrated.v1`）、粘贴/发送/生成图片（`images/`，30 天 / 200 MB 上限且随会话清理） |
 | **临时 / 可重建缓存** | `utools.getPluginTempPath()`（降级 `os.tmpdir()` / 浏览器 `localStorage`） | 运行期 / 短期 | **否** | 模型列表缓存（`models`）、技能列表缓存（`skills`）、默认配置缓存（`defaults`）、终端登录/安装临时脚本 |
 | **用户导出文件** | `utools.showSaveDialog()` / `utools.getPath('downloads')` | 用户管理 | **否** | 会话 Markdown 导出、操作记录导出、生成图片另存 |
@@ -211,7 +216,7 @@ npm run build  # 构建生产包 dist/（须无报错）
 每次发布新版本前，必须以 **`dist/` 目录**（而非源码根目录）为对象完成以下逐项核验：
 
 - [ ] **图标原创性**：`dist/logo.png` 为原创设计，SHA-256 ≠ `c4a8ac6e06310f40e2512d44f5eace46376351f769ac689519a8ff486c18fe62`，非框架默认图。
-- [ ] **同步库纯净度**：检索 `dist/` 中 `utools.db` / `utools.dbStorage` 调用，确认仅存分组/会话/偏好等用户数据，**无**缓存、日志、临时数据或大二进制。
+- [ ] **同步库纯净度**：检索 `dist/` 中 `utools.db` / `utools.dbStorage` 调用，确认仅存快速分组/快速会话/工作台默认配置/偏好等用户数据，**无**缓存、日志、临时数据或大二进制；不得再出现旧工作台分组键（`pideck.groups.v1`）的读写。
 - [ ] **Preload 明文与最小暴露**：`dist/preload.js` 与 `dist/shared/*.cjs` 均未压缩/混淆，无 `.jsc`；未向 `window` 暴露 `fs`/`child_process` 或任意路径/命令/URL 通道。
 - [ ] **安全边界**：`openExternal` 仅放行 `http:`/`https:` 且仅调 `shellOpenExternal`；`openPath` 经白名单根目录 + `realpathSync` 校验且文件仅调 `shellShowItemInFolder`；高风险工具权限默认关闭且有显式确认。
 - [ ] **无远程脚本与剪贴板轮询**：`dist/index.html` 与 `dist/assets/*.js` 无远程 `<script>`、`eval`/`new Function` 或后台剪贴板轮询。

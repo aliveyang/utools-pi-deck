@@ -1,6 +1,6 @@
 // 工作区文件：目录树、原地编辑草稿、sha256 保存、增删移导入与 Worktree 信息
 import { ref, computed } from 'vue'
-import { defaultWrap, ancestorsOf, toWorkspaceRel } from '../file-tree.js'
+import { defaultWrap, ancestorsOf, toWorkspaceRel, buildTree, flattenFilter } from '../file-tree.js'
 
 const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|avif)$/i
 const MARKDOWN_EXT_RE = /\.(md|markdown)$/i
@@ -35,6 +35,7 @@ export function useWorkspaceFiles({ getCwd, isRunning, showToast }) {
   function sameCwd(cwd) { return (getCwd() || '') === (cwd || '') }
 
   const treePath = computed(() => getCwd() || '')
+  const tree = computed(() => buildTree(entries.value))
   const isReadOnly = computed(() => !!isRunning())
 
   function draftKey(p) { return `${treePath.value}\u0000${p}` }
@@ -111,26 +112,17 @@ export function useWorkspaceFiles({ getCwd, isRunning, showToast }) {
   }
 
   function visibleEntries() {
-    const q = query.value.trim().toLowerCase()
-    if (q) return entries.value.filter(e => e.path.toLowerCase().includes(q))
+    // 搜索时切扁平过滤（file-tree.flattenFilter）；平时按树深度优先展开已打开目录
+    const q = query.value.trim()
+    if (q) return flattenFilter(tree.value, q)
     const out = []
-    const sorted = entries.value.slice().sort((a, b) => {
-      const da = a.path.split('/').length
-      const db = b.path.split('/').length
-      if (da !== db) return da - db
-      if (!!a.dir !== !!b.dir) return a.dir ? -1 : 1
-      return a.path.localeCompare(b.path)
-    })
-    for (const e of sorted) {
-      const parts = e.path.split('/')
-      let visible = true
-      for (let i = 1; i < parts.length; i++) {
-        const parent = parts.slice(0, i).join('/')
-        const pe = entries.value.find(x => x.path === parent)
-        if (pe && pe.dir && !expanded.value[parent]) { visible = false; break }
+    const walk = node => {
+      for (const child of node.children || []) {
+        out.push(child)
+        if (child.dir && expanded.value[child.path]) walk(child)
       }
-      if (visible) out.push(e)
     }
+    walk(tree.value)
     return out
   }
 

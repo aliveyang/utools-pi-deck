@@ -78,7 +78,7 @@ function more(fn) {
     <div class="more-wrap">
       <button class="bar-btn" title="更多会话操作" @click="toggleMore">⋯</button>
       <div v-if="moreOpen" class="more-pop open" @mouseleave="moreOpen = false">
-        <button :disabled="!context || currentRunning || compacting || !caps.ok" @click="more(() => emit('compact'))">{{ compacting ? '压缩中…' : '压缩上下文' }}</button>
+        <button :disabled="!context || currentRunning || compacting || !caps.ok" @click="guarded(() => more(() => emit('compact')), $event)">{{ compacting ? '压缩中…' : '压缩上下文' }}</button>
         <button :disabled="!canFork || currentRunning" @click="more(() => emit('fork'))">从历史消息分叉</button>
         <button :disabled="!canFork || currentRunning || cloning" @click="more(() => emit('clone'))">{{ cloning ? '复制中…' : '复制会话' }}</button>
         <button @click="more(() => emit('export'))">导出 Markdown</button>
@@ -90,7 +90,7 @@ function more(fn) {
 
 <style scoped>
 .wb-bar {
-  flex: none; min-height: 28px; padding: 3px 14px; border-top: 1px solid var(--line); background: var(--paper);
+  flex: none; height: 28px; box-sizing: border-box; padding: 0 14px; border-top: 1px solid var(--line); background: var(--paper);
   display: flex; align-items: center; gap: 7px; font-size: 11px; color: var(--ink-2); position: relative;
 }
 .ctx-pill { display: inline-flex; align-items: center; gap: 5px; padding: 2px 6px; border-radius: 5px; }
